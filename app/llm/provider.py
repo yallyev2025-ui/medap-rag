@@ -22,12 +22,14 @@ from typing import Any
 import openai
 
 from app.llm.registry import (
+    DEEPSEEK,
+    OPENAI,
     ModelProfile,
     model_candidates,
     profile,
     remember_working_model,
 )
-from app.llm.task_map import DEEPSEEK, OPENAI, Task, resolve_provider
+from app.llm.task_map import Task, resolve_provider
 from app.llm.usage import record_usage
 from config import settings
 
