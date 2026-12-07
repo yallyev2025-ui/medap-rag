@@ -12,6 +12,7 @@ import types
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 os.environ.setdefault("DATABASE_URL", "postgresql+asyncpg://u:p@localhost/db")
 os.environ.setdefault("OPENAI_API_KEY", "x")
+os.environ.setdefault("GROQ_API_KEY", "x")
 
 
 class _Anything(types.ModuleType):
@@ -95,13 +96,13 @@ async def main() -> None:
 
     # голосовой вопрос бесплатному: отказ, лимит не тратится, распознавание не вызывается
     transcribed: list[str] = []
-    from app.llm import provider as llm
+    from app.voice import bot_audio
 
-    async def fake_transcribe(audio, name="x"):
-        transcribed.append(name)
+    async def fake_transcribe(data, api_key, hint=""):
+        transcribed.append("voice.ogg")
         return "Какие стадии воспаления?"
 
-    llm.transcribe = fake_transcribe  # type: ignore[assignment]
+    bot_audio.transcribe_ogg = fake_transcribe  # type: ignore[assignment]
     m = FakeMessage(voice=object())
     ctx = {"count": True}
     await q.handle_voice_question(m, free, ctx)
@@ -117,14 +118,14 @@ async def main() -> None:
     q.answer_question = fake_answer  # type: ignore[assignment]
     m2 = FakeMessage(voice=object())
     await q.handle_voice_question(m2, paid, {"count": True})
-    ok(asked == [("Какие стадии воспаления?", False)] and transcribed == ["voice.ogg"], "подписчик: вопрос распознан и отправлен в обычный поток, ответ текстом (голосом отвечает только «Звонок»)")
+    ok(asked == [("Какие стадии воспаления?", True)] and transcribed == ["voice.ogg"], "подписчик: вопрос распознан Groq, ответ отправлен в обычный поток с озвучкой")
     ok(any("Вы спросили" in t for t, _ in m2.sent), "бот показал, что услышал")
 
     # тишина в записи → просьба повторить, лимит не тратится
-    async def silent(audio, name="x"):
+    async def silent(data, api_key, hint=""):
         return "   "
 
-    llm.transcribe = silent  # type: ignore[assignment]
+    bot_audio.transcribe_ogg = silent  # type: ignore[assignment]
     m3 = FakeMessage(voice=object())
     ctx3 = {"count": True}
     await q.handle_voice_question(m3, paid, ctx3)
@@ -192,25 +193,32 @@ async def main() -> None:
     await q.cmd_voice(m5, free, c5)
     ok(c5["count"] is False and "подписчиков" in m5.sent[0][0], "/voice бесплатному — отказ")
 
-    # озвучка: опасные теги и разметка убираются до синтеза
+    # озвучка: опасные теги и разметка убираются до синтеза, звук — Silero → OGG
     from bot import voice_reply
 
     calls: list[tuple] = []
+    fail = {"on": False}
 
-    async def fake_synth(text, voice, speed, fmt):
-        calls.append((text, voice, fmt))
-        return b"opus", 0.0
+    class FakeTts:
+        sample_rate = 24000
 
-    llm.synthesize = fake_synth  # type: ignore[assignment]
+        async def synth(self, text, voice, speed=1.0, **kw):
+            if fail["on"]:
+                raise RuntimeError("tts down")
+            calls.append((text, voice, speed))
+            return types.SimpleNamespace(audio=b"pcm", sample_rate=24000)
+
+    async def fake_ogg(pcm, rate=24000):
+        return b"opus"
+
+    voice_reply.get_tts = lambda: FakeTts()  # type: ignore[assignment]
+    voice_reply.pcm_to_ogg = fake_ogg  # type: ignore[assignment]
     m6 = FakeMessage(text="x")
     res = await voice_reply.speak_to(m6, "<b>Воспаление</b> — реакция [1], см. https://x.ru", "echo")
-    ok(res and m6.voices == 1 and calls[0][0] == "Воспаление — реакция , см." or calls[0][0].startswith("Воспаление"), "теги и ссылки убраны, отправлено голосовым")
-    ok(calls[0][1:] == ("echo", "opus"), "голос и формат opus")
+    ok(res and m6.voices == 1 and calls[0][0].startswith("Воспаление"), "теги и ссылки убраны, отправлено голосовым")
+    ok(calls[0][1] == "echo", "голос передан в Silero")
 
-    async def boom(text, voice, speed, fmt):
-        raise RuntimeError("tts down")
-
-    llm.synthesize = boom  # type: ignore[assignment]
+    fail["on"] = True
     m7 = FakeMessage(text="x")
     ok(await voice_reply.speak_to(m7, "Текст ответа здесь", None) is False and "Не удалось озвучить" in m7.sent[-1][0], "сбой озвучки не ломает ответ")
 
