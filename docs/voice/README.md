@@ -41,8 +41,6 @@ Telegram не включены — это отдельный шаг, чтобы 
 1. На `medap-rag`:
    - `VOICE_V2=1`
    - `GROQ_API_KEY=…` (можно позже: без ключа работает OpenAI Whisper)
-   - `VOICE_TTS_MODE=ws`
-   - `VOICE_SITE_URL=https://www.medapstudy.ru` (или `SLIDES_SITE_URL`)
 2. На сайте (`apps/web`):
    - `MEDAP_VOICE_V2=1`
    - `MEDAP_VOICE_WS_URL=wss://<rag-host>` (CSP `connect-src` добавится сам)
@@ -50,7 +48,7 @@ Telegram не включены — это отдельный шаг, чтобы 
 
 Откат: `MEDAP_VOICE_V2=0` на сайте (мгновенно, без деплоя кода — переменная
 читается на старте процесса Next; при изменении нужен перезапуск контейнера).
-Полный откат: `VOICE_V2=0` + `VOICE_TTS_MODE=next`.
+Полный откат: `VOICE_V2=0` на сервере.
 
 ## Ограничения этой итерации
 

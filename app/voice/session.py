@@ -26,6 +26,7 @@ from typing import Any
 import httpx
 
 from app.voice import emotions, protocol, stt as stt_mod
+from app.voice import config as vc
 from app.voice.metrics import TurnMetrics
 from app.voice.store import SessionStore, Snapshot
 from app.voice.vad import Endpointer, SileroVad
@@ -73,7 +74,6 @@ class VoiceSession:
         persona: str = "mentor",
         sample_rate: int = 16000,
         site_url: str,
-        settings: Any,
         stt: stt_mod.GroqStt,
         tts: Any,
         llm: Any = None,
@@ -87,7 +87,6 @@ class VoiceSession:
         self.persona = persona_of(persona)
         self.sample_rate = sample_rate
         self.site_url = site_url.rstrip("/")
-        self.settings = settings
         self.stt = stt
         self.tts = tts
         self.llm = llm
@@ -106,21 +105,19 @@ class VoiceSession:
         self.exam_state: dict[str, object] = {"answers": [], "followups": 0}
         self.first_turn = False
 
-        self.vad = SileroVad(settings.VOICE_VAD_THRESHOLD, sample_rate)
+        self.vad = SileroVad(vc.VAD_THRESHOLD, sample_rate)
         self.energy = not self.vad.ready
-        self.end_silence = settings.VOICE_ENDPOINT_EXAM_MS if self.mode == "exam" else settings.VOICE_ENDPOINT_TALK_MS
+        self.end_silence = vc.ENDPOINT_EXAM_MS if self.mode == "exam" else vc.ENDPOINT_TALK_MS
         self.endpointer = Endpointer(
             end_silence_ms=self.end_silence,
-            min_speech_ms=settings.VOICE_VAD_MIN_SPEECH_MS,
-            max_speech_ms=int(settings.VOICE_MAX_SPEECH_SECONDS * 1000),
+            min_speech_ms=vc.VAD_MIN_SPEECH_MS,
+            max_speech_ms=int(vc.MAX_SPEECH_SECONDS * 1000),
         )
         self._frame = bytearray()
         self._frame_bytes = int(sample_rate * 32 / 1000) * 2
         self._ring: deque[bytes] = deque()
-        self._preroll_bytes = int(sample_rate * settings.VOICE_VAD_PREROLL_MS / 1000) * 2
-        self._postroll_bytes = int(sample_rate * settings.VOICE_VAD_POSTROLL_MS / 1000) * 2
+        self._preroll_bytes = int(sample_rate * vc.VAD_PREROLL_MS / 1000) * 2
         self._speech = bytearray()
-        self._postroll = 0
         self._capturing = False
         self._generation = 0
         self._turn_task: asyncio.Task | None = None
@@ -135,8 +132,8 @@ class VoiceSession:
         self._emo_invalid = 0
         self._ctx: Any = None
         self._window_start = 0
-        self._window_step = int((settings.VOICE_STT_WINDOW_SECONDS - settings.VOICE_STT_OVERLAP_SECONDS) * sample_rate) * 2
-        self._window_size = int(settings.VOICE_STT_WINDOW_SECONDS * sample_rate) * 2
+        self._window_step = int((vc.STT_WINDOW_SECONDS - vc.STT_OVERLAP_SECONDS) * sample_rate) * 2
+        self._window_size = int(vc.STT_WINDOW_SECONDS * sample_rate) * 2
         self.closed = False
 
     # --- отправка -----------------------------------------------------------
@@ -158,10 +155,10 @@ class VoiceSession:
             {
                 "t": "session",
                 "id": self.id,
-                "expiresAt": int(time.time()) + int(self.settings.VOICE_WS_MAX_MINUTES * 60),
+                "expiresAt": int(time.time()) + int(vc.WS_MAX_MINUTES * 60),
                 "persona": self.persona.id,
                 "mode": self.mode,
-                "history": self.history[-self.settings.VOICE_HISTORY_TURNS:],
+                "history": self.history[-vc.HISTORY_TURNS:],
                 "sampleRate": self.sample_rate,
             }
         )
@@ -178,7 +175,7 @@ class VoiceSession:
         snap = STORES.get(self.store_key)
         if snap is None:
             return
-        self.history = list(snap.history)[-self.settings.VOICE_HISTORY_TURNS:]
+        self.history = list(snap.history)[-vc.HISTORY_TURNS:]
         self.turn_id = max(self.turn_id, snap.turn_id)
         if snap.exam:
             self.exam = snap.exam
@@ -193,7 +190,7 @@ class VoiceSession:
         STORES.put(
             self.store_key,
             Snapshot(
-                history=self.history[-self.settings.VOICE_HISTORY_TURNS:],
+                history=self.history[-vc.HISTORY_TURNS:],
                 exam=self.exam,
                 question=self.question,
                 exam_session=self.exam_session,
@@ -228,7 +225,7 @@ class VoiceSession:
                 self.sample_rate = message.sampleRate if 8000 <= message.sampleRate <= 48000 else self.sample_rate
                 if message.mode in protocol.MODES:
                     self.mode = message.mode
-                    self.end_silence = self.settings.VOICE_ENDPOINT_EXAM_MS if self.mode == "exam" else self.settings.VOICE_ENDPOINT_TALK_MS
+                    self.end_silence = vc.ENDPOINT_EXAM_MS if self.mode == "exam" else vc.ENDPOINT_TALK_MS
                     self.endpointer.end_silence_ms = self.end_silence
                 self.persona = persona_of(message.persona)
                 if message.subject:
@@ -307,16 +304,12 @@ class VoiceSession:
 
     async def _frame_step(self, frame: bytes) -> None:
         prob = self.vad.prob(frame)
-        voiced = prob >= (0.25 if self.energy else self.settings.VOICE_VAD_THRESHOLD)
+        voiced = prob >= (0.25 if self.energy else vc.VAD_THRESHOLD)
         event = self.endpointer.feed(voiced, 32)
         if not self.endpointer.active:
             self._remember_preroll(frame)
         if self.endpointer.active:
             self._speech.extend(frame)
-            if voiced:
-                self._postroll = 0
-            else:
-                self._postroll += len(frame)
             self._maybe_window()
             if len(self._speech) > self._window_size * 4:
                 # Страховка от утечки: буфер не должен расти бесконечно.
@@ -344,7 +337,6 @@ class VoiceSession:
         existing = bytes(self._speech)
         self._speech = bytearray(b"".join(self._ring) + existing)
         self._ring.clear()
-        self._postroll = 0
         self.endpointer.active = True
         self.endpointer.speech_ms = 0
         self.endpointer.silence_ms = 0
@@ -361,7 +353,7 @@ class VoiceSession:
         if how == "overflow":
             speech = speech[-self._window_size:] if len(speech) > self._window_size else speech
         duration = len(speech) / 2 / self.sample_rate
-        if duration * 1000 < self.settings.VOICE_VAD_MIN_SPEECH_MS:
+        if duration * 1000 < vc.VAD_MIN_SPEECH_MS:
             return
         if stt_mod.silence(speech):
             return
@@ -408,7 +400,7 @@ class VoiceSession:
             # потеряются между окном и хвостом.
             pending = [task for task in self._window_tasks if not task.done()]
             if pending:
-                await asyncio.wait(pending, timeout=self.settings.GROQ_STT_TIMEOUT_TAIL * 2)
+                await asyncio.wait(pending, timeout=vc.STT_TIMEOUT_TAIL * 2)
             partials = [self._partials[i] for i in sorted(self._partials)]
             if pcm:
                 try:
@@ -456,7 +448,7 @@ class VoiceSession:
         if self._cancelled_turn == turn_id:
             return
         self.history.append({"role": "student", "text": text})
-        self.history = self.history[-self.settings.VOICE_HISTORY_TURNS:]
+        self.history = self.history[-vc.HISTORY_TURNS:]
         self._save()
 
         form: dict[str, str] = {
@@ -543,7 +535,7 @@ class VoiceSession:
         answer = " ".join(said).strip()
         if answer:
             self.history.append({"role": "assistant", "text": answer})
-            self.history = self.history[-self.settings.VOICE_HISTORY_TURNS:]
+            self.history = self.history[-vc.HISTORY_TURNS:]
         self._save()
         metrics.set("emotions", self._emo_total)
         metrics.set("emotion_invalid", self._emo_invalid)
@@ -569,8 +561,6 @@ class VoiceSession:
         await self._send({"t": "sentence", "text": clean, "seq": seq, "turnId": turn_id, "part": event.get("part")})
         said.append(clean)
         if self._cancelled_turn == turn_id:
-            return seq
-        if self.settings.VOICE_TTS_MODE != "ws":
             return seq
         result = await self.tts.synth(clean, self.persona.voice, self.persona.rate, llm=self.llm, openai_voice=self.persona.openai_voice)
         if result is None:
@@ -599,11 +589,7 @@ class VoiceSession:
         return seq
 
 
-def make_stt(settings: Any) -> stt_mod.GroqStt:
-    return stt_mod.GroqStt(
-        settings.GROQ_API_KEY,
-        settings.GROQ_BASE_URL,
-        settings.GROQ_STT_MODEL,
-        timeout=settings.GROQ_STT_TIMEOUT,
-        tail_timeout=settings.GROQ_STT_TIMEOUT_TAIL,
-    )
+def make_stt() -> stt_mod.GroqStt:
+    from config import settings
+
+    return stt_mod.GroqStt(settings.GROQ_API_KEY)

@@ -16,6 +16,7 @@ import logging
 
 from fastapi import APIRouter, WebSocket, WebSocketDisconnect
 
+from app.voice import config as vc
 from app.voice import protocol
 from app.voice.call_link import verify_call_token
 from app.voice.session import VoiceSession, make_stt
@@ -52,24 +53,23 @@ def _settings():
     return settings
 
 
-async def get_tts(settings=None) -> SileroTts:
+async def get_tts() -> SileroTts:
     """Один экземпляр на процесс: модель Silero грузится ровно один раз."""
     global _tts
-    settings = settings or _settings()
     if _tts is None:
         async with _tts_lock:
             if _tts is None:
                 _tts = SileroTts(
-                    model_id=settings.SILERO_MODEL_ID,
-                    fallback_model_id=settings.SILERO_FALLBACK_MODEL_ID,
-                    sample_rate=settings.SILERO_SAMPLE_RATE,
-                    workers=settings.SILERO_TTS_WORKERS,
-                    queue=settings.SILERO_TTS_QUEUE,
-                    threads=settings.SILERO_TTS_THREADS,
-                    cache_mb=settings.VOICE_TTS_CACHE_MB,
-                    max_chars=settings.VOICE_TTS_MAX_CHARS,
-                    timeout=settings.VOICE_TTS_TIMEOUT,
-                    enabled=settings.VOICE_TTS_MODE == "ws",
+                    model_id=vc.SILERO_MODEL_ID,
+                    fallback_model_id=vc.SILERO_FALLBACK_MODEL_ID,
+                    sample_rate=vc.SILERO_SAMPLE_RATE,
+                    workers=vc.SILERO_WORKERS,
+                    queue=vc.SILERO_QUEUE,
+                    threads=vc.SILERO_THREADS,
+                    cache_mb=vc.TTS_CACHE_MB,
+                    max_chars=vc.TTS_MAX_CHARS,
+                    timeout=vc.TTS_TIMEOUT,
+                    enabled=True,
                 )
     return _tts
 
@@ -77,10 +77,10 @@ async def get_tts(settings=None) -> SileroTts:
 async def warmup() -> None:
     """Прогрев в фоне при старте приложения: первый ответ не платит за загрузку весов."""
     settings = _settings()
-    if not settings.VOICE_V2 or settings.VOICE_TTS_MODE != "ws":
+    if not settings.VOICE_V2:
         return
     try:
-        tts = await get_tts(settings)
+        tts = await get_tts()
         await tts.warmup()
         logger.info("Голос v2: TTS прогрет (%s)", tts.stats())
     except Exception as exc:
@@ -88,15 +88,13 @@ async def warmup() -> None:
 
 
 def _site_url(settings) -> str:
-    return (settings.VOICE_SITE_URL or settings.SLIDES_SITE_URL or "").rstrip("/")
+    return (settings.SLIDES_SITE_URL or "").rstrip("/")
 
 
 def status() -> dict[str, object]:
     """Готовность голоса для /ready: включён ли путь и загружена ли модель (без загрузки по требованию)."""
-    settings = _settings()
     return {
-        "enabled": bool(settings.VOICE_V2),
-        "tts_mode": settings.VOICE_TTS_MODE,
+        "enabled": bool(_settings().VOICE_V2),
         "tts": _tts.stats() if _tts is not None else "not_loaded",
         "sessions": _active,
     }
@@ -117,7 +115,7 @@ async def voice_ws(ws: WebSocket) -> None:
     if not site:
         await ws.close(code=1011, reason="site url not configured")
         return
-    if not await _try_acquire(settings.VOICE_WS_MAX_SESSIONS):
+    if not await _try_acquire(vc.WS_MAX_SESSIONS):
         await ws.close(code=1013, reason="too many sessions")
         return
 
@@ -127,7 +125,7 @@ async def voice_ws(ws: WebSocket) -> None:
         mode = ws.query_params.get("mode") or "talk"
         subject = ws.query_params.get("subject")
         persona = ws.query_params.get("persona") or "mentor"
-        tts = await get_tts(settings)
+        tts = await get_tts()
         llm = None
         try:
             from app.llm import provider as llm  # запасной OpenAI TTS живёт там же
@@ -141,8 +139,7 @@ async def voice_ws(ws: WebSocket) -> None:
             subject=subject,
             persona=persona,
             site_url=site,
-            settings=settings,
-            stt=make_stt(settings),
+            stt=make_stt(),
             tts=tts,
             llm=llm,
             glossary=ws.query_params.get("hint") or "",
@@ -150,7 +147,7 @@ async def voice_ws(ws: WebSocket) -> None:
         await session.hello()
         # VAD грузится в фоне: первые кадры обрабатываются по энергии, затем — моделью.
         asyncio.create_task(session.prepare())
-        await _loop(ws, session, settings)
+        await _loop(ws, session)
     except WebSocketDisconnect:
         pass
     except Exception as exc:
@@ -170,9 +167,9 @@ async def voice_ws(ws: WebSocket) -> None:
             pass
 
 
-async def _loop(ws: WebSocket, session: VoiceSession, settings) -> None:
-    idle = settings.VOICE_WS_IDLE_MINUTES * 60
-    deadline = asyncio.get_running_loop().time() + settings.VOICE_WS_MAX_MINUTES * 60
+async def _loop(ws: WebSocket, session: VoiceSession) -> None:
+    idle = vc.WS_IDLE_MINUTES * 60
+    deadline = asyncio.get_running_loop().time() + vc.WS_MAX_MINUTES * 60
     while not session.closed:
         remaining = deadline - asyncio.get_running_loop().time()
         if remaining <= 0:
@@ -188,7 +185,7 @@ async def _loop(ws: WebSocket, session: VoiceSession, settings) -> None:
             return
         if message.get("bytes") is not None:
             data = message["bytes"]
-            if len(data) > settings.VOICE_WS_MAX_FRAME_BYTES * 4:
+            if len(data) > vc.WS_MAX_FRAME_BYTES * 4:
                 await ws.send_json(protocol.error("ws_failed", "Слишком большой аудиокадр.", retryable=False))
                 continue
             await session.feed(data)
@@ -197,7 +194,7 @@ async def _loop(ws: WebSocket, session: VoiceSession, settings) -> None:
         if raw is None:
             continue
         try:
-            parsed = protocol.parse(raw, settings.VOICE_WS_MAX_JSON_BYTES)
+            parsed = protocol.parse(raw, vc.WS_MAX_JSON_BYTES)
         except ValueError as exc:
             await ws.send_json(protocol.error("ws_failed", str(exc), retryable=False))
             continue

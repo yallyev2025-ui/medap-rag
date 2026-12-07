@@ -25,6 +25,7 @@ from array import array
 from collections import OrderedDict
 from dataclasses import dataclass
 
+from app.voice import config as vc
 from app.voice.text import prepare_for_silero, split_tts
 
 logger = logging.getLogger(__name__)
@@ -159,15 +160,15 @@ class SileroTts:
     def __init__(
         self,
         *,
-        model_id: str = "v5_6_ru",
-        fallback_model_id: str = "v4_ru",
-        sample_rate: int = 24000,
-        workers: int = 2,
-        queue: int = 8,
-        threads: int = 4,
-        cache_mb: int = 256,
-        max_chars: int = 300,
-        timeout: float = 8.0,
+        model_id: str = vc.SILERO_MODEL_ID,
+        fallback_model_id: str = vc.SILERO_FALLBACK_MODEL_ID,
+        sample_rate: int = vc.SILERO_SAMPLE_RATE,
+        workers: int = vc.SILERO_WORKERS,
+        queue: int = vc.SILERO_QUEUE,
+        threads: int = vc.SILERO_THREADS,
+        cache_mb: int = vc.TTS_CACHE_MB,
+        max_chars: int = vc.TTS_MAX_CHARS,
+        timeout: float = vc.TTS_TIMEOUT,
         enabled: bool = True,
     ) -> None:
         self.model_id = model_id

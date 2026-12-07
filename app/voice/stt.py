@@ -22,6 +22,8 @@ import wave
 from array import array
 from dataclasses import dataclass
 
+from app.voice import config as vc
+
 logger = logging.getLogger(__name__)
 
 # Слова-галлюцинации Whisper: появляются на тишине и шуме, в ответ студента не годятся.
@@ -173,7 +175,7 @@ def billable_seconds(seconds: float) -> float:
 class GroqStt:
     """Клиент Groq STT. Ключ только на сервере; без ключа `enabled` = False."""
 
-    def __init__(self, api_key: str, base_url: str, model: str, timeout: float = 8.0, tail_timeout: float = 15.0) -> None:
+    def __init__(self, api_key: str, base_url: str = vc.STT_BASE_URL, model: str = vc.STT_MODEL, timeout: float = vc.STT_TIMEOUT, tail_timeout: float = vc.STT_TIMEOUT_TAIL) -> None:
         self.api_key = api_key
         self.base_url = base_url.rstrip("/")
         self.model = model
