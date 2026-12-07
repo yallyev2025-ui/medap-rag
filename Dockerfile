@@ -28,6 +28,7 @@ ENV PYTHONUNBUFFERED=1 \
     # Веса моделей кладём в образ, а не в кэш пользователя: файловая система
     # приложения на App Platform эфемерная, иначе каждый рестарт качал бы ~4.5 ГБ.
     HF_HOME=/opt/models \
+    TORCH_HOME=/opt/models/torch \
     PORT=8000
 
 # torch по умолчанию тянет CUDA-колёса (~2.5 ГБ лишнего веса в образе), а GPU
@@ -60,6 +61,23 @@ SentenceTransformer('${EMBEDDING_MODEL_NAME}')" && exit 0; \
     done; exit 1
 # KEEP_TORCH_RERANKER=1 — положить большой реранкер в образ (запасной путь RERANKER_BACKEND=torch)
 RUN if [ "$KEEP_TORCH_RERANKER" = "1" ]; then python -c "from sentence_transformers import CrossEncoder; CrossEncoder('${RERANKER_MODEL_NAME}')"; fi
+
+# Голос v2: веса Silero (TTS + VAD) в образ, чтобы старт контейнера не зависел от
+# доступности github/models.silero.ai. Если сборщик не достучался — не валим деплой:
+# модель лениво скачается при первом обращении (VOICE_V2=1), а без неё будет OpenAI.
+ARG BUILD_SILERO=1
+ARG SILERO_MODEL_ID=v5_6_ru
+RUN if [ "$BUILD_SILERO" = "1" ]; then \
+        for attempt in 1 2 3; do \
+            python -c "\
+import torch; \
+m, _ = torch.hub.load('snakers4/silero-models', 'silero_tts', language='ru', speaker='${SILERO_MODEL_ID}', trust_repo=True); \
+m.apply_tts(text='Проверка ударений: анамнез, эмболия, тромбоцитопения.', speaker='eugene', sample_rate=24000, put_accent=True, put_yo=True); \
+torch.hub.load('snakers4/silero-vad', 'silero_vad', trust_repo=True)" && exit 0; \
+            echo "Silero: попытка $attempt не удалась"; sleep 15; \
+        done; \
+        echo "Silero не скачалась на сборке — загрузится при старте"; \
+    fi
 
 # Реранкер int8/ONNX (RERANKER_BACKEND=onnx — теперь по умолчанию): скачать большую модель, сжать, подобрать порог (threshold.json рядом с моделью —
 # бот читает его сам), удалить большую — всё одним шагом (scripts/build_reranker.sh), поэтому в слой образа остаётся только сжатая (~0.6 ГБ).

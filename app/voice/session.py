@@ -1,0 +1,609 @@
+"""Сессия голосового разговора v2 (этап 1–3).
+
+Одна WebSocket-сессия = один непрерывный разговор. Клиент присылает PCM16 16 кГц
+кадрами, сервер сам решает, когда человек начал и закончил говорить (VAD), режет
+речь на окна по 10 с и распознаёт их Groq, склеивая стыки. Финальный текст уходит в
+существующий `/api/call/turn` сайта с `tts=off`: вся логика диалога, экзамена и
+оценки остаётся там, дублировать её нельзя. Ответ приходит NDJSON-потоком; сессия
+отдаёт субтитры, эмоции и синтезированный звук (Silero) по фрагментам.
+
+Всё ограничено: одно соединение на токен, таймаут простоя, максимум 30 минут,
+буфер речи ≤ 30 с, очередь синтеза с отбрасыванием. Ошибка провайдера не рвёт
+разговор — она превращается в понятное сообщение и возврат в `listening`.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+import time
+import uuid
+from collections import deque
+from dataclasses import dataclass
+from typing import Any
+
+import httpx
+
+from app.voice import emotions, protocol, stt as stt_mod
+from app.voice.metrics import TurnMetrics
+from app.voice.store import SessionStore, Snapshot
+from app.voice.vad import Endpointer, SileroVad
+from app.observability.context import request_context
+
+logger = logging.getLogger(__name__)
+
+AUDIO_CHUNK = 16 * 1024
+JSON_AUDIO = "audio"
+
+# Одно хранилище на процесс: переподключение продолжает разговор, но БД не нужна.
+STORES = SessionStore()
+
+
+@dataclass(frozen=True)
+class Persona:
+    id: str
+    voice: str
+    openai_voice: str
+    rate: float
+
+
+PERSONAS: dict[str, Persona] = {
+    "mentor": Persona("mentor", "eugene", "onyx", 1.0),
+    "kind": Persona("kind", "baya", "nova", 0.95),
+    "strict": Persona("strict", "aidar", "echo", 0.92),
+    "cheerful": Persona("cheerful", "xenia", "shimmer", 1.12),
+    "professor": Persona("professor", "kseniya", "fable", 0.88),
+}
+
+
+def persona_of(value: str | None) -> Persona:
+    return PERSONAS.get(value or "", PERSONAS["mentor"])
+
+
+class VoiceSession:
+    def __init__(
+        self,
+        ws: Any,
+        token: str,
+        claims: dict[str, object],
+        *,
+        mode: str = "talk",
+        subject: str | None = None,
+        persona: str = "mentor",
+        sample_rate: int = 16000,
+        site_url: str,
+        settings: Any,
+        stt: stt_mod.GroqStt,
+        tts: Any,
+        llm: Any = None,
+        glossary: str = "",
+    ) -> None:
+        self.ws = ws
+        self.token = token
+        self.claims = claims
+        self.mode = mode if mode in protocol.MODES else "talk"
+        self.subject = subject or (claims.get("subject") if isinstance(claims.get("subject"), str) else None)
+        self.persona = persona_of(persona)
+        self.sample_rate = sample_rate
+        self.site_url = site_url.rstrip("/")
+        self.settings = settings
+        self.stt = stt
+        self.tts = tts
+        self.llm = llm
+        self.glossary = glossary
+
+        self.id = uuid.uuid4().hex[:16]
+        self.store_key = SessionStore.key_for(token)
+        self.created = time.monotonic()
+        self.turn_id = 0
+        self.state = "idle"
+        self.history: list[dict[str, str]] = []
+        self.exam: str | None = None
+        self.question: str | None = None
+        self.explain_style = "auto"
+        self.exam_session: str | None = None
+        self.exam_state: dict[str, object] = {"answers": [], "followups": 0}
+        self.first_turn = False
+
+        self.vad = SileroVad(settings.VOICE_VAD_THRESHOLD, sample_rate)
+        self.energy = not self.vad.ready
+        self.end_silence = settings.VOICE_ENDPOINT_EXAM_MS if self.mode == "exam" else settings.VOICE_ENDPOINT_TALK_MS
+        self.endpointer = Endpointer(
+            end_silence_ms=self.end_silence,
+            min_speech_ms=settings.VOICE_VAD_MIN_SPEECH_MS,
+            max_speech_ms=int(settings.VOICE_MAX_SPEECH_SECONDS * 1000),
+        )
+        self._frame = bytearray()
+        self._frame_bytes = int(sample_rate * 32 / 1000) * 2
+        self._ring: deque[bytes] = deque()
+        self._preroll_bytes = int(sample_rate * settings.VOICE_VAD_PREROLL_MS / 1000) * 2
+        self._postroll_bytes = int(sample_rate * settings.VOICE_VAD_POSTROLL_MS / 1000) * 2
+        self._speech = bytearray()
+        self._postroll = 0
+        self._capturing = False
+        self._generation = 0
+        self._turn_task: asyncio.Task | None = None
+        self._stt_task: asyncio.Task | None = None
+        self._cancelled_turn: int | None = None
+        self._partials: dict[int, str] = {}
+        self._window_seq = 0
+        self._window_tasks: set[asyncio.Task] = set()
+        self._last_stt_ms = 0.0
+        self._bytes_in = 0
+        self._emo_total = 0
+        self._emo_invalid = 0
+        self._ctx: Any = None
+        self._window_start = 0
+        self._window_step = int((settings.VOICE_STT_WINDOW_SECONDS - settings.VOICE_STT_OVERLAP_SECONDS) * sample_rate) * 2
+        self._window_size = int(settings.VOICE_STT_WINDOW_SECONDS * sample_rate) * 2
+        self.closed = False
+
+    # --- отправка -----------------------------------------------------------
+    async def _send(self, payload: dict[str, object]) -> None:
+        try:
+            await self.ws.send_json(payload)
+        except Exception:
+            self.closed = True
+
+    async def _send_bytes(self, data: bytes) -> None:
+        try:
+            await self.ws.send_bytes(data)
+        except Exception:
+            self.closed = True
+
+    async def hello(self) -> None:
+        self._restore()
+        await self._send(
+            {
+                "t": "session",
+                "id": self.id,
+                "expiresAt": int(time.time()) + int(self.settings.VOICE_WS_MAX_MINUTES * 60),
+                "persona": self.persona.id,
+                "mode": self.mode,
+                "history": self.history[-self.settings.VOICE_HISTORY_TURNS:],
+                "sampleRate": self.sample_rate,
+            }
+        )
+
+    async def prepare(self) -> None:
+        """Загрузка Silero VAD в отдельном потоке: скачивание весов не должно вешать event loop."""
+        if self.vad.ready:
+            return
+        loaded = await asyncio.to_thread(self.vad.load)
+        self.energy = not loaded
+
+    def _restore(self) -> None:
+        """Продолжение разговора после обрыва: последние ходы и экзаменационная сессия."""
+        snap = STORES.get(self.store_key)
+        if snap is None:
+            return
+        self.history = list(snap.history)[-self.settings.VOICE_HISTORY_TURNS:]
+        self.turn_id = max(self.turn_id, snap.turn_id)
+        if snap.exam:
+            self.exam = snap.exam
+        if snap.question:
+            self.question = snap.question
+        if snap.exam_session:
+            self.exam_session = snap.exam_session
+        if snap.exam_state:
+            self.exam_state = snap.exam_state
+
+    def _save(self) -> None:
+        STORES.put(
+            self.store_key,
+            Snapshot(
+                history=self.history[-self.settings.VOICE_HISTORY_TURNS:],
+                exam=self.exam,
+                question=self.question,
+                exam_session=self.exam_session,
+                exam_state=self.exam_state,
+                turn_id=self.turn_id,
+            ),
+        )
+
+    async def _set_state(self, state: str) -> None:
+        if self.state == state:
+            return
+        self.state = state
+        await self._send({"t": "state", "state": state, "turnId": self.turn_id})
+
+    def _set_context(self) -> None:
+        """Атрибуция расхода (журнал llm): все вызовы внутри сессии — канал ws этого пользователя."""
+        if self._ctx is not None:
+            return
+        ctx = request_context(user_id=str(self.claims.get("tg") or ""), channel="ws", workflow="VOICE_TURN")
+        ctx.__enter__()
+        self._ctx = ctx
+
+    # --- входящие сообщения -------------------------------------------------
+    async def handle(self, message: protocol.ClientMessage) -> None:
+        if message.t == "ping":
+            await self._send({"t": "pong", "at": message.at or time.time()})
+            return
+        if message.t == "start" or message.t == "resume":
+            # resume не несёт параметров: иначе он бы стёр восстановленные из
+            # хранилища режим, персонажа и экзамен.
+            if message.t == "start":
+                self.sample_rate = message.sampleRate if 8000 <= message.sampleRate <= 48000 else self.sample_rate
+                if message.mode in protocol.MODES:
+                    self.mode = message.mode
+                    self.end_silence = self.settings.VOICE_ENDPOINT_EXAM_MS if self.mode == "exam" else self.settings.VOICE_ENDPOINT_TALK_MS
+                    self.endpointer.end_silence_ms = self.end_silence
+                self.persona = persona_of(message.persona)
+                if message.subject:
+                    self.subject = message.subject[:120]
+                self.exam = (message.exam or "").strip() or None
+                self.question = (message.question or "").strip() or None
+                self.explain_style = message.explainStyle if message.explainStyle in protocol.EXPLAIN_STYLES else "auto"
+                self.first_turn = bool(self.exam) and not self.history
+            elif message.resumeFrom is not None:
+                self.turn_id = max(self.turn_id, int(message.resumeFrom))
+            self._set_context()
+            self._save()
+            await self._set_state("listening")
+            return
+        if message.t == "ptt_start":
+            await self._begin_speech()
+            return
+        if message.t == "ptt_end":
+            await self._end_speech("ptt")
+            return
+        if message.t == "speech_start":
+            # Клиентский VAD заметил речь раньше серверного: начинаем не ждать.
+            if not self.endpointer.active:
+                await self._begin_speech()
+            return
+        if message.t == "cancel":
+            await self.cancel(message.reason, message.turnId)
+            return
+        if message.t == "text":
+            text = message.text.strip()[:3000]
+            if text:
+                await self._cancel_turn("user")
+                self.turn_id += 1
+                self._turn_task = asyncio.create_task(self._run_turn(text, self.turn_id))
+
+    async def cancel(self, reason: str = "user", turn_id: int | None = None) -> None:
+        if turn_id is not None and turn_id != self.turn_id:
+            return
+        self._cancelled_turn = self.turn_id
+        await self._cancel_turn(reason)
+        await self._set_state("listening")
+
+    async def _cancel_turn(self, reason: str) -> None:
+        task = self._turn_task
+        if task and not task.done():
+            task.cancel()
+            try:
+                await task
+            except (asyncio.CancelledError, Exception):
+                pass
+        self._turn_task = None
+
+    async def close(self) -> None:
+        """Обрыв соединения: отменяем текущий ход и ожидающую расшифровку, чтобы не копить задачи."""
+        self.closed = True
+        self._save()
+        await self._cancel_turn("error")
+        if self._ctx is not None:
+            self._ctx.__exit__(None, None, None)
+            self._ctx = None
+        task = self._stt_task
+        if task and not task.done():
+            task.cancel()
+
+    # --- приём PCM и VAD ----------------------------------------------------
+    async def feed(self, data: bytes) -> None:
+        """Бинарный кадр. VAD работает по 32 мс; речь копится вместе с pre/post-roll."""
+        if self.closed or not data:
+            return
+        self._bytes_in += len(data)
+        self._frame.extend(data)
+        while len(self._frame) >= self._frame_bytes:
+            frame = bytes(self._frame[:self._frame_bytes])
+            del self._frame[:self._frame_bytes]
+            await self._frame_step(frame)
+
+    async def _frame_step(self, frame: bytes) -> None:
+        prob = self.vad.prob(frame)
+        voiced = prob >= (0.25 if self.energy else self.settings.VOICE_VAD_THRESHOLD)
+        event = self.endpointer.feed(voiced, 32)
+        if not self.endpointer.active:
+            self._remember_preroll(frame)
+        if self.endpointer.active:
+            self._speech.extend(frame)
+            if voiced:
+                self._postroll = 0
+            else:
+                self._postroll += len(frame)
+            self._maybe_window()
+            if len(self._speech) > self._window_size * 4:
+                # Страховка от утечки: буфер не должен расти бесконечно.
+                await self._end_speech("overflow")
+        if event == "start":
+            await self._begin_speech()
+        elif event == "end":
+            await self._end_speech("vad")
+        elif event == "max":
+            await self._end_speech("max")
+
+    def _remember_preroll(self, frame: bytes) -> None:
+        self._ring.append(frame)
+        while sum(len(f) for f in self._ring) > self._preroll_bytes:
+            self._ring.popleft()
+
+    async def _begin_speech(self) -> None:
+        if self._capturing:
+            return
+        self._capturing = True
+        self._generation += 1
+        self._partials = {}
+        self._window_seq = 0
+        self._window_start = 0
+        existing = bytes(self._speech)
+        self._speech = bytearray(b"".join(self._ring) + existing)
+        self._ring.clear()
+        self._postroll = 0
+        self.endpointer.active = True
+        self.endpointer.speech_ms = 0
+        self.endpointer.silence_ms = 0
+        self._cancelled_turn = None
+        await self._cancel_turn("barge_in")
+        await self._set_state("listening")
+
+    async def _end_speech(self, how: str) -> None:
+        self._capturing = False
+        self.endpointer.active = False
+        self.endpointer.reset()
+        speech = bytes(self._speech)
+        self._speech = bytearray()
+        if how == "overflow":
+            speech = speech[-self._window_size:] if len(speech) > self._window_size else speech
+        duration = len(speech) / 2 / self.sample_rate
+        if duration * 1000 < self.settings.VOICE_VAD_MIN_SPEECH_MS:
+            return
+        if stt_mod.silence(speech):
+            return
+        generation = self._generation
+        tail_start = self._window_start
+        tail = speech[tail_start:] if tail_start < len(speech) else b""
+        await self._emit_tail(generation, tail)
+
+    def _maybe_window(self) -> None:
+        while len(self._speech) - self._window_start >= self._window_size:
+            window = bytes(self._speech[self._window_start:self._window_start + self._window_size])
+            self._window_start += self._window_step
+            generation = self._generation
+            index = self._window_seq
+            self._window_seq += 1
+            task = asyncio.create_task(self._stt_window(generation, window, index))
+            self._window_tasks.add(task)
+            task.add_done_callback(self._window_tasks.discard)
+
+    def _merged_partials(self) -> str:
+        merged = ""
+        for index in sorted(self._partials):
+            merged = stt_mod.merge_texts(merged, self._partials[index])
+        return merged
+
+    async def _stt_window(self, generation: int, pcm: bytes, index: int) -> None:
+        if not pcm:
+            return
+        try:
+            result = await self.stt.transcribe(pcm, self.sample_rate, self._hint(), tail=False)
+        except Exception as exc:
+            logger.warning("STT окна не удался: %s", exc)
+            return
+        if generation != self._generation or not result.text:
+            return
+        self._partials[index] = result.text
+        await self._send({"t": "partial", "text": self._merged_partials().strip(), "stable": True})
+
+    async def _emit_tail(self, generation: int, pcm: bytes) -> None:
+        async def worker() -> None:
+            text = ""
+            started = time.monotonic()
+            # Дожидаемся окон, которые ещё распознаются: иначе последние слова
+            # потеряются между окном и хвостом.
+            pending = [task for task in self._window_tasks if not task.done()]
+            if pending:
+                await asyncio.wait(pending, timeout=self.settings.GROQ_STT_TIMEOUT_TAIL * 2)
+            partials = [self._partials[i] for i in sorted(self._partials)]
+            if pcm:
+                try:
+                    result = await self.stt.transcribe(pcm, self.sample_rate, self._hint(), tail=True)
+                    text = result.text
+                except Exception as exc:
+                    logger.warning("STT хвоста не удался: %s", exc)
+                    if not partials:
+                        await self._send(protocol.error("stt_failed", "Не расслышал, повторите, пожалуйста.", retryable=True))
+                        await self._set_state("listening")
+                        return
+            parts = [p for p in partials + ([text] if text else []) if p]
+            final = ""
+            for part in parts:
+                final = stt_mod.merge_texts(final, part)
+            if not final:
+                await self._send(protocol.error("stt_empty", "Не расслышал: говорите ближе к микрофону.", retryable=True))
+                await self._set_state("listening")
+                return
+            if generation != self._generation:
+                return
+            self._last_stt_ms = (time.monotonic() - started) * 1000
+            self._partials = {}
+            self.turn_id += 1
+            self._cancelled_turn = None
+            await self._send({"t": "transcript", "text": final, "final": True, "turnId": self.turn_id})
+            self._turn_task = asyncio.create_task(self._run_turn(final, self.turn_id))
+
+        self._stt_task = asyncio.create_task(worker())
+
+    def _hint(self) -> str:
+        tail = self.history[-1]["text"] if self.history else ""
+        return stt_mod.hint_prompt(self.glossary, tail)
+
+    # --- ход диалога --------------------------------------------------------
+    async def _run_turn(self, text: str, turn_id: int) -> None:
+        metrics = TurnMetrics(self.id, turn_id, self.mode)
+        metrics.mark("text_ready")
+        metrics.set("stt_ms", round(self._last_stt_ms))
+        metrics.set("vad_end_ms", self.end_silence)
+        metrics.set("bytes_in", self._bytes_in)
+        self._emo_total = 0
+        self._emo_invalid = 0
+        await self._set_state("thinking")
+        if self._cancelled_turn == turn_id:
+            return
+        self.history.append({"role": "student", "text": text})
+        self.history = self.history[-self.settings.VOICE_HISTORY_TURNS:]
+        self._save()
+
+        form: dict[str, str] = {
+            "t": self.token,
+            "text": text,
+            "voice": self.persona.openai_voice,
+            "history": json.dumps(self.history[:-1][-12:], ensure_ascii=False),
+            "tts": "off",
+            "persona": self.persona.id,
+            "mode": self.mode,
+        }
+        if self.subject:
+            form["subject"] = self.subject
+        if self.mode == "exam" and self.exam:
+            form["exam"] = self.exam
+            form["examState"] = json.dumps(self.exam_state, ensure_ascii=False)
+            if self.exam_session:
+                form["voiceSession"] = self.exam_session
+            if self.first_turn:
+                form["first"] = "1"
+                self.first_turn = False
+
+        said: list[str] = []
+        seq = 0
+        finished = False
+        timeout = httpx.Timeout(connect=5.0, read=200.0, write=10.0, pool=5.0)
+        try:
+            async with httpx.AsyncClient(timeout=timeout) as client:
+                async with client.stream("POST", f"{self.site_url}/api/call/turn", data=form) as response:
+                    if response.status_code != 200:
+                        body = (await response.aread()).decode("utf-8", "ignore")[:300]
+                        logger.warning("call/turn %s: %s", response.status_code, body)
+                        code = "budget_exhausted" if response.status_code in (402, 403) else "llm_failed"
+                        await self._send(protocol.error(code, "Не получилось ответить, попробуйте ещё раз.", retryable=True, turn_id=turn_id))
+                        await self._send({"t": "turn_end", "turnId": turn_id, "reason": "error"})
+                        await self._set_state("listening")
+                        return
+                    async for line in response.aiter_lines():
+                        if not line.strip():
+                            continue
+                        try:
+                            event = json.loads(line)
+                        except json.JSONDecodeError:
+                            continue
+                        kind = event.get("t")
+                        if kind == "say":
+                            seq = await self._say(event, turn_id, seq, metrics, said)
+                        elif kind == "heard":
+                            heard = str(event.get("text") or "")
+                            if heard:
+                                await self._send({"t": "transcript", "text": heard, "final": True, "turnId": turn_id})
+                        elif kind == "session":
+                            self.exam_session = str(event.get("id") or "") or None
+                        elif kind == "exam":
+                            self.exam_state = {
+                                "answers": event.get("answers") or self.exam_state.get("answers") or [],
+                                "followups": event.get("followups", self.exam_state.get("followups", 0)),
+                            }
+                            await self._send(
+                                {
+                                    "t": "exam",
+                                    "state": event.get("state"),
+                                    "answers": self.exam_state["answers"],
+                                    "followups": self.exam_state["followups"],
+                                    "score": event.get("score"),
+                                    "turnId": turn_id,
+                                }
+                            )
+                            if event.get("state") == "finished":
+                                finished = True
+                            self._save()
+                        elif kind == "done":
+                            metrics.set("cost_usd", event.get("costUsd"))
+                            metrics.set("gap", bool(event.get("gap")))
+                        elif kind == "error":
+                            await self._send(protocol.error("llm_failed", str(event.get("message") or "Сбой разговора"), retryable=True, turn_id=turn_id))
+        except asyncio.CancelledError:
+            await self._send({"t": "turn_end", "turnId": turn_id, "reason": "cancelled"})
+            raise
+        except Exception as exc:
+            logger.warning("Ход разговора не удался: %s", exc)
+            await self._send(protocol.error("llm_failed", "Связь с ответом прервалась, попробуйте ещё раз.", retryable=True, turn_id=turn_id))
+
+        answer = " ".join(said).strip()
+        if answer:
+            self.history.append({"role": "assistant", "text": answer})
+            self.history = self.history[-self.settings.VOICE_HISTORY_TURNS:]
+        self._save()
+        metrics.set("emotions", self._emo_total)
+        metrics.set("emotion_invalid", self._emo_invalid)
+        metrics.emit()
+        if self._cancelled_turn == turn_id:
+            return
+        await self._send({"t": "turn_end", "turnId": turn_id, "reason": "exam_finished" if finished else "done"})
+        await self._set_state("listening")
+
+    async def _say(self, event: dict[str, Any], turn_id: int, seq: int, metrics: TurnMetrics, said: list[str]) -> int:
+        raw = str(event.get("text") or "").strip()
+        if not raw:
+            return seq
+        parsed = emotions.parse(raw)
+        clean = parsed.text.strip()
+        if not clean:
+            return seq
+        self._emo_total += len(parsed.cues)
+        self._emo_invalid += parsed.invalid
+        for cue in parsed.cues:
+            await self._send(emotions.to_wire(cue, turn_id))
+        seq += 1
+        await self._send({"t": "sentence", "text": clean, "seq": seq, "turnId": turn_id, "part": event.get("part")})
+        said.append(clean)
+        if self._cancelled_turn == turn_id:
+            return seq
+        if self.settings.VOICE_TTS_MODE != "ws":
+            return seq
+        result = await self.tts.synth(clean, self.persona.voice, self.persona.rate, llm=self.llm, openai_voice=self.persona.openai_voice)
+        if result is None:
+            return seq
+        metrics.mark("first_audio" if "first_audio" not in metrics.marks else f"audio_{seq}")
+        await self._set_state("speaking")
+        duration_ms = int(len(result.audio) / 2 / result.sample_rate * 1000) if result.fmt == "pcm16" else 0
+        await self._send(
+            {
+                "t": JSON_AUDIO,
+                "seq": seq,
+                "format": result.fmt,
+                "sampleRate": result.sample_rate,
+                "durationMs": duration_ms,
+                "text": clean,
+                "turnId": turn_id,
+                "provider": result.provider,
+                "cached": result.cached,
+            }
+        )
+        for offset in range(0, len(result.audio), AUDIO_CHUNK):
+            if self._cancelled_turn == turn_id:
+                return seq
+            await self._send_bytes(result.audio[offset:offset + AUDIO_CHUNK])
+        await self._send({"t": "audio_end", "seq": seq, "turnId": turn_id})
+        return seq
+
+
+def make_stt(settings: Any) -> stt_mod.GroqStt:
+    return stt_mod.GroqStt(
+        settings.GROQ_API_KEY,
+        settings.GROQ_BASE_URL,
+        settings.GROQ_STT_MODEL,
+        timeout=settings.GROQ_STT_TIMEOUT,
+        tail_timeout=settings.GROQ_STT_TIMEOUT_TAIL,
+    )

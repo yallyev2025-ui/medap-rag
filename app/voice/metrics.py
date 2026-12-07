@@ -1,0 +1,42 @@
+"""Метрики одного хода голосового режима v2 (этап 1).
+
+Пишем то, что нужно для бюджета задержки и стоимости: VAD, STT, первый звук, полный
+ход. Без этого нельзя ни доказать 1,5 с, ни понять, где именно встали.
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+import time
+
+logger = logging.getLogger("medap.voice.metrics")
+
+
+class TurnMetrics:
+    def __init__(self, session_id: str, turn_id: int, mode: str) -> None:
+        self.session_id = session_id
+        self.turn_id = turn_id
+        self.mode = mode
+        self.started = time.monotonic()
+        self.marks: dict[str, float] = {}
+        self.data: dict[str, object] = {}
+
+    def mark(self, name: str) -> None:
+        self.marks[name] = (time.monotonic() - self.started) * 1000
+
+    def set(self, name: str, value: object) -> None:
+        self.data[name] = value
+
+    def emit(self) -> dict[str, object]:
+        payload: dict[str, object] = {
+            "event": "voice_turn",
+            "session": self.session_id,
+            "turn": self.turn_id,
+            "mode": self.mode,
+            "total_ms": round((time.monotonic() - self.started) * 1000),
+            **{f"{k}_ms": round(v) for k, v in self.marks.items()},
+            **self.data,
+        }
+        logger.info(json.dumps(payload, ensure_ascii=False))
+        return payload

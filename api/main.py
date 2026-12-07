@@ -12,6 +12,7 @@ Railway-сервисом — чтобы не грузить эмбеддер (~2
 (сценарист medap → этот API); если понадобится публичный доступ — усилить отдельно.
 """
 
+import asyncio
 import logging
 
 from fastapi import Depends, FastAPI, Header, HTTPException
@@ -40,6 +41,17 @@ app = FastAPI(title="MedAP Student AI")
 # реранкер занимают ~4.5 ГБ и должны жить в памяти в единственном экземпляре.
 app.include_router(v1_router)
 app.include_router(admin_router)
+# Голосовой режим v2 (план docs/voice): WS живёт в этом же процессе, чтобы модель
+# Silero и эмбеддер не дублировались в памяти. При VOICE_V2=0 эндпоинт закрывается.
+from app.voice import ws as voice_ws  # noqa: E402
+
+app.include_router(voice_ws.router)
+
+
+@app.on_event("startup")
+async def _voice_v2_warmup() -> None:
+    # Прогрев в фоне: не задерживает старт бота и healthcheck.
+    asyncio.create_task(voice_ws.warmup())
 
 # Лимит на размер тела запроса ДО парсинга в модель (батч 14, app/security/body_size.py) —
 # запас ~40% сверх декодированного MB-предела задачи: тело — это base64 (+33%) плюс
@@ -133,7 +145,7 @@ async def ready():
 
     return JSONResponse(
         status_code=code,
-        content={"status": status, "db": db_ok, "models": models.value},
+        content={"status": status, "db": db_ok, "models": models.value, "voice": voice_ws.status()},
     )
 
 

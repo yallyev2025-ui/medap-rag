@@ -148,6 +148,65 @@ class Settings(BaseSettings):
     # Знаков на один запрос озвучки: длиннее — режется по абзацам и озвучивается частями
     TTS_MAX_CHARS: int = 4000
     TTS_CACHE_ITEMS: int = 64
+
+    # --- Голосовой режим v2 (план docs/voice) ---------------------------------
+    # Главный выключатель: True — новый путь (WS + VAD + Groq + Silero), False — прежний
+    # HTTP-путь (MediaRecorder → /api/call/hear → /api/call/turn). Старый путь остаётся
+    # рабочим всегда: это и есть откат, для него не нужен деплой.
+    VOICE_V2: bool = False
+    # Публичный адрес medap-rag для WS: wss://… (пусто — voice/ws не подключается).
+    VOICE_WS_PUBLIC_URL: str = ""
+    # Адрес сайта для обратного вызова /api/call/turn из WS. Пусто — берём SLIDES_SITE_URL.
+    VOICE_SITE_URL: str = ""
+
+    # Groq STT: ключ только на сервере. Пусто — распознавание идёт прежним OpenAI Whisper.
+    # Тариф $0,04/час аудио, минимальная тарифицируемая длина — 10 секунд.
+    GROQ_API_KEY: str = ""
+    GROQ_BASE_URL: str = "https://api.groq.com/openai/v1"
+    GROQ_STT_MODEL: str = "whisper-large-v3-turbo"
+    GROQ_STT_TIMEOUT: float = 8.0
+    GROQ_STT_TIMEOUT_TAIL: float = 15.0
+    # Окно распознавания = минимальная тарифицируемая длина Groq.
+    VOICE_STT_WINDOW_SECONDS: float = 10.0
+    # Перекрытие только для склейки стыков; дубли убирает LCS.
+    VOICE_STT_OVERLAP_SECONDS: float = 0.4
+
+    # VAD (Silero). Порог 0…1; min_speech — короче считаем шумом и не отправляем в STT.
+    VOICE_VAD_THRESHOLD: float = 0.5
+    VOICE_VAD_MIN_SPEECH_MS: int = 250
+    VOICE_VAD_PREROLL_MS: int = 300
+    VOICE_VAD_POSTROLL_MS: int = 300
+    # Сколько тишины считать концом реплики. В экзамене человек думает дольше.
+    VOICE_ENDPOINT_TALK_MS: int = 1000
+    VOICE_ENDPOINT_EXAM_MS: int = 2500
+    # Дольше этого одна реплика не длится: принудительный конец, чтобы не копить память.
+    VOICE_MAX_SPEECH_SECONDS: float = 30.0
+
+    # TTS: next — озвучивает сайт (как сейчас), ws — Silero внутри medap-rag.
+    VOICE_TTS_MODE: str = "next"
+    SILERO_MODEL_ID: str = "v5_6_ru"
+    # Если v5_6_ru в torch.hub недоступна — пробуем v4_ru (тот же интерфейс apply_tts).
+    SILERO_FALLBACK_MODEL_ID: str = "v4_ru"
+    SILERO_SAMPLE_RATE: int = 24000
+    SILERO_TTS_THREADS: int = 4
+    # Одновременных синтезов: больше — очередь растёт, меньше — не успеваем за речью.
+    SILERO_TTS_WORKERS: int = 2
+    # Сколько фрагментов может ждать синтеза; лишние отбрасываются (лучше пропустить, чем копить).
+    SILERO_TTS_QUEUE: int = 8
+    VOICE_TTS_CACHE_MB: int = 256
+    VOICE_TTS_MAX_CHARS: int = 300
+    VOICE_TTS_TIMEOUT: float = 8.0
+
+    # Лимиты WebSocket-сессии (защита памяти и счёта).
+    VOICE_WS_MAX_JSON_BYTES: int = 64 * 1024
+    VOICE_WS_MAX_FRAME_BYTES: int = 8 * 1024
+    VOICE_WS_MAX_MINUTES: int = 30
+    VOICE_WS_IDLE_MINUTES: float = 2.0
+    VOICE_WS_HEARTBEAT_SECONDS: float = 15.0
+    # Одновременных голосовых сессий на процесс: 11 CPU не выдержат больше.
+    VOICE_WS_MAX_SESSIONS: int = 8
+    # Сколько ходов истории переживает переподключение.
+    VOICE_HISTORY_TURNS: int = 40
     # МБ — устный ответ короткий, а тарификация у Whisper по минутам аудио, а не
     # по МБ файла, поэтому лимит на размер защищает не от лишних денег, а от
     # раздутого запроса.
