@@ -20,7 +20,7 @@ from app.voice import config as vc
 from app.voice import protocol
 from app.voice.call_link import verify_call_token
 from app.voice.session import VoiceSession, make_stt
-from app.voice.tts import SileroTts
+from app.voice.tts import get_tts
 
 logger = logging.getLogger(__name__)
 
@@ -28,8 +28,6 @@ router = APIRouter()
 
 _active = 0
 _active_lock = asyncio.Lock()
-_tts: SileroTts | None = None
-_tts_lock = asyncio.Lock()
 
 
 async def _try_acquire(limit: int) -> bool:
@@ -53,34 +51,13 @@ def _settings():
     return settings
 
 
-async def get_tts() -> SileroTts:
-    """Один экземпляр на процесс: модель Silero грузится ровно один раз."""
-    global _tts
-    if _tts is None:
-        async with _tts_lock:
-            if _tts is None:
-                _tts = SileroTts(
-                    model_id=vc.SILERO_MODEL_ID,
-                    fallback_model_id=vc.SILERO_FALLBACK_MODEL_ID,
-                    sample_rate=vc.SILERO_SAMPLE_RATE,
-                    workers=vc.SILERO_WORKERS,
-                    queue=vc.SILERO_QUEUE,
-                    threads=vc.SILERO_THREADS,
-                    cache_mb=vc.TTS_CACHE_MB,
-                    max_chars=vc.TTS_MAX_CHARS,
-                    timeout=vc.TTS_TIMEOUT,
-                    enabled=True,
-                )
-    return _tts
-
-
 async def warmup() -> None:
     """Прогрев в фоне при старте приложения: первый ответ не платит за загрузку весов."""
     settings = _settings()
     if not settings.VOICE_V2:
         return
     try:
-        tts = await get_tts()
+        tts = get_tts()
         await tts.warmup()
         logger.info("Голос v2: TTS прогрет (%s)", tts.stats())
     except Exception as exc:
@@ -95,7 +72,7 @@ def status() -> dict[str, object]:
     """Готовность голоса для /ready: включён ли путь и загружена ли модель (без загрузки по требованию)."""
     return {
         "enabled": bool(_settings().VOICE_V2),
-        "tts": _tts.stats() if _tts is not None else "not_loaded",
+        "tts": get_tts().stats(),
         "sessions": _active,
     }
 
@@ -125,12 +102,7 @@ async def voice_ws(ws: WebSocket) -> None:
         mode = ws.query_params.get("mode") or "talk"
         subject = ws.query_params.get("subject")
         persona = ws.query_params.get("persona") or "mentor"
-        tts = await get_tts()
-        llm = None
-        try:
-            from app.llm import provider as llm  # запасной OpenAI TTS живёт там же
-        except Exception:
-            llm = None
+        tts = get_tts()
         session = VoiceSession(
             ws,
             token,
@@ -141,7 +113,6 @@ async def voice_ws(ws: WebSocket) -> None:
             site_url=site,
             stt=make_stt(),
             tts=tts,
-            llm=llm,
             glossary=ws.query_params.get("hint") or "",
         )
         await session.hello()

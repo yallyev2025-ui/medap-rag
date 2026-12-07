@@ -11,13 +11,13 @@ Groq STT, локальный Silero TTS, эмоции и персонажи. С�
 Браузер (AudioWorklet, PCM16 16 кГц)
   → WS wss://<rag>/voice/ws?t=<токен>&mode=&persona=
       ├─ Silero VAD → границы реплики, pre/post-roll
-      ├─ Groq whisper-large-v3-turbo (окна 10 с, LCP-склейка) → OpenAI Whisper (fallback)
+      ├─ Groq whisper-large-v3-turbo (окна 10 с, LCP-склейка), без платного OpenAI
       └─ POST <site>/api/call/turn  (tts=off)
             └─ существующая логика диалога/экзамена/оценки (Next)
       ← NDJSON: say / heard / exam / done
       ├─ эмоции [[e:…]] → событие emotion
       ├─ Silero TTS (24 кГц, кэш, кроссфейд) → binary audio
-      └─ OpenAI TTS (fallback) → mp3
+      └─ сбой Silero → ответ остаётся текстом (без платного отката)
   ← Web Audio планировщик (turnId, отмена, без щелей)
 ```
 
@@ -30,17 +30,21 @@ Groq STT, локальный Silero TTS, эмоции и персонажи. С�
 |---|---|
 | 0. Предпосылки | флаги, конфиг, `docs/voice/decisions.md`; **замеры не делались** — по решению владельца проверяет он |
 | 1. Транспорт | `app/voice/{ws,session,vad,stt,store,protocol,metrics}.py`, клиент `audio-engine/mic/voice-client/protocol` |
-| 2. Silero TTS | `app/voice/tts.py`: ленивая загрузка, пул, кэш LRU, ресемплинг, кроссфейд, откат на OpenAI |
+| 2. Silero TTS | `app/voice/tts.py`: ленивая загрузка, пул, кэш LRU, ресемплинг, кроссфейд; платного отката нет |
 | 3. Эмоции/персонажи | `app/voice/emotions.py`, `apps/web/src/lib/call/personas.ts`, конверт в `real.ts` (только WS-путь) |
+| 3b. Контекст | `apps/web/src/lib/call/context.ts`: конспект темы/билета при старте, поиск только как запасной |
+| 7–8. Экзамен и Telegram | пауза 4 с, реплика до 10 минут; бот — Groq STT + Silero OGG/Opus |
+| 9–10. Замеры и выкатка | `scripts/voice_load.py`, `load-report.md`, `runbook.md` |
 
-Бот (`bot/voice_reply.py`) по-прежнему использует OpenAI TTS: Silero + OGG/Opus для
-Telegram не включены — это отдельный шаг, чтобы не менять голос бота без A/B.
+Бот (`bot/voice_reply.py`) использует тот же движок: Groq STT и Silero TTS
+(OGG/Opus через `ffmpeg`). OpenAI в голосе больше не используется — решение
+владельца 07.12.2026.
 
 ## Включение
 
 1. На `medap-rag`:
    - `VOICE_V2=1`
-   - `GROQ_API_KEY=…` (можно позже: без ключа работает OpenAI Whisper)
+   - `GROQ_API_KEY=…` (обязателен для STT: платного OpenAI-отката больше нет)
 2. На сайте (`apps/web`):
    - `MEDAP_VOICE_V2=1`
    - `MEDAP_VOICE_WS_URL=wss://<rag-host>` (CSP `connect-src` добавится сам)
@@ -53,8 +57,8 @@ Telegram не включены — это отдельный шаг, чтобы 
 ## Ограничения этой итерации
 
 - Замеры RTF/нагрузки не делались: цифры в `baseline.md` заполняет владелец.
-- Биллинг: Silero бесплатен (CPU), расход OpenAI-откатa пишется в журнал `medap-rag`.
-  Существующие резерв/списание в Next не тронуты — двойного списания нет.
+- Биллинг: Silero бесплатен (CPU), платного OpenAI в голосе нет. Существующие
+  резерв/списание в Next не тронуты — двойного списания нет.
 - Экзаменационная сессия по-прежнему живёт в Next; WS только передаёт `exam`-события
   и `voiceSession`.
 - Мобильный маскот (этап 4) не подключён: эмоции уже приходят событиями `emotion`

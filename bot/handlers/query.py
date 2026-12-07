@@ -280,8 +280,9 @@ async def handle_question(message: Message, db_user: User, usage_ctx: dict) -> N
 
 @router.message(F.voice, StateFilter(None))
 async def handle_voice_question(message: Message, db_user: User, usage_ctx: dict) -> None:
-    """Голосовой вопрос (подписчикам): распознаём, отвечаем текстом и голосом. Остальным — вежливый отказ без траты лимита."""
-    from app.llm import provider as llm
+    """Голосовой вопрос (подписчикам): распознаём Groq, отвечаем текстом и голосом Silero. Остальным — вежливый отказ без траты лимита."""
+    from app.voice.bot_audio import transcribe_ogg
+    from config import settings
 
     if not can_use_deep(db_user):
         await message.answer(VOICE_PREMIUM_TEXT)
@@ -291,7 +292,7 @@ async def handle_voice_question(message: Message, db_user: User, usage_ctx: dict
     try:
         buffer = await message.bot.download(message.voice)
         with request_context(user_id=f"telegram:{db_user.id}", channel="telegram", workflow="SPEECH_TO_TEXT"):
-            question = await llm.transcribe(buffer.read(), "voice.ogg")
+            question = await transcribe_ogg(buffer.read(), settings.GROQ_API_KEY)
     except Exception:
         logger.exception("Ошибка распознавания голосового вопроса")
         await _set_status(status, ERROR_TEXT)
@@ -303,8 +304,8 @@ async def handle_voice_question(message: Message, db_user: User, usage_ctx: dict
         usage_ctx["count"] = False
         return
     await message.answer(f"🎤 Вы спросили: {question}")
-    # Отвечаем текстом: голосом отвечает только «Звонок» (решение владельца 02.11.2026)
-    await answer_question(message, db_user, usage_ctx, question)
+    # Тот же алгоритм, что в «Звонке»: ответ текстом и голосом Silero.
+    await answer_question(message, db_user, usage_ctx, question, voice_reply=True)
 
 
 @router.callback_query(F.data == "speak:1")
@@ -429,6 +430,10 @@ async def answer_question(message: Message, db_user: User, usage_ctx: dict, ques
     await _clear_status(status)
     # Кнопки «📖 источник · стр.» по реально процитированным источникам (проверенные id из базы)
     await _send_answer(message, answer, citation_buttons(result.citations))
+    if voice_reply:
+        async with async_session() as session:
+            voice = await get_voice(session, db_user.id)
+        await speak_to(message, answer, voice)
     async with async_session() as session:
         await log_query(
             session, db_user.id, question, answer, result.subject_used, response_time_ms

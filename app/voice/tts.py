@@ -1,16 +1,12 @@
-"""Локальный синтез речи Silero (этап 2) с откатом на OpenAI.
+"""Локальный синтез речи Silero (этап 2). Без платного OpenAI.
 
 Почему локально: Silero на CPU стоит ≈ 0 за символ, а `tts-1` — $15 за миллион знаков.
-Но у локального пути есть цена: CPU и память. Поэтому здесь всё ограничено —
-одна загруженная модель на процесс, пул на N одновременных синтезов, очередь с
-отбрасыванием лишнего и LRU-кэш в мегабайтах.
+Владелец 07.12.2026: OpenAI в голосе больше не используем — он заметно дороже.
+Поэтому при сбое Silero ответ уходит текстом: разговор не рвётся, но и счёт не растёт.
 
 Текст приходит уже очищенным от разметки и меток эмоций, с раскрытыми сокращениями
 и ударениями (`prepare_for_silero`). Фрагменты режутся по 20–300 знаков, между ними
 кроссфейд 5 мс, чтобы не было щелчков.
-
-Если модель не загрузилась, упала или не уложилась в таймаут — прозрачный откат на
-OpenAI TTS (mp3). Если и он недоступен — ответ уходит текстом: разговор не рвётся.
 """
 
 from __future__ import annotations
@@ -30,14 +26,16 @@ from app.voice.text import prepare_for_silero, split_tts
 
 logger = logging.getLogger(__name__)
 
-# Голоса Silero (v4/v5 ru) и соответствие голосам OpenAI для отката.
+# Голоса Silero (v4/v5 ru). Пять персонажей из плана §3.5.
 VOICES = ("aidar", "eugene", "baya", "kseniya", "xenia")
-OPENAI_FALLBACK = {
-    "eugene": "onyx",
-    "baya": "nova",
-    "aidar": "echo",
-    "xenia": "shimmer",
-    "kseniya": "fable",
+# Если в настройках остался голос OpenAI (старые записи), переводим его в Silero.
+VOICE_ALIASES = {
+    "onyx": "eugene",
+    "nova": "baya",
+    "echo": "aidar",
+    "shimmer": "xenia",
+    "fable": "kseniya",
+    "alloy": "eugene",
 }
 
 CROSSFADE_MS = 5
@@ -244,18 +242,22 @@ class SileroTts:
             parts.append(normalize_peak(pcm))
         return concat_pcm16(parts, sample_rate=self.sample_rate)
 
-    def _key(self, text: str, voice: str, rate: float, openai_voice: str) -> str:
-        return hashlib.sha256(f"{voice}|{rate:.3f}|{self.sample_rate}|{openai_voice}|{text}".encode("utf-8")).hexdigest()
+    def _key(self, text: str, voice: str, rate: float) -> str:
+        return hashlib.sha256(f"{voice}|{rate:.3f}|{self.sample_rate}|{text}".encode("utf-8")).hexdigest()
 
     async def synth(self, text: str, voice: str, rate: float = 1.0, *, llm=None, openai_voice: str | None = None) -> TtsResult | None:
-        """Готовый PCM16 нужной частоты или mp3-откат. `None` — звука нет, ответ остаётся текстом."""
+        """Готовый PCM16 нужной частоты. `None` — звука нет, ответ остаётся текстом.
+
+        `llm` и `openai_voice` оставлены в подписи для совместимости со старыми
+        вызовами, но платный OpenAI больше не используется (решение владельца 07.12.2026).
+        """
         spoken = prepare_for_silero(text)
         if not spoken:
             return None
+        voice = VOICE_ALIASES.get(voice, voice)
         voice = voice if voice in VOICES else "eugene"
         rate = min(1.2, max(0.8, float(rate or 1.0)))
-        fb_voice = openai_voice or OPENAI_FALLBACK.get(voice, "nova")
-        key = self._key(spoken, voice, rate, fb_voice)
+        key = self._key(spoken, voice, rate)
 
         cached = self.cache.get(key)
         if cached is not None:
@@ -263,7 +265,7 @@ class SileroTts:
 
         if self.enabled and not self._load_failed:
             if not await asyncio.to_thread(self._load_sync):
-                return await self._fallback(spoken, fb_voice, rate, llm, key)
+                return None
             # Ограничение очереди: лучше потерять фрагмент, чем копить память и задержку.
             if self._inflight >= self._queue_limit:
                 self.dropped += 1
@@ -284,24 +286,13 @@ class SileroTts:
                 logger.debug("Silero: %.2f с, %d байт, %s", took, len(pcm), voice)
                 return result
             except Exception as exc:
-                logger.warning("Silero TTS не ответил за %.1f с, откат на OpenAI: %s", self.timeout, exc)
-                return await self._fallback(spoken, fb_voice, rate, llm, key)
+                # Без платного отката: текст уже ушёл субтитрами, разговор не рвётся.
+                logger.warning("Silero TTS не ответил за %.1f с: %s", self.timeout, exc)
+                return None
             finally:
                 self._inflight -= 1
 
-        return await self._fallback(spoken, fb_voice, rate, llm, key)
-
-    async def _fallback(self, text: str, voice: str, rate: float, llm, key: str) -> TtsResult | None:
-        if llm is None:
-            return None
-        try:
-            audio, cost = await llm.synthesize(text, voice=voice, speed=rate)
-        except Exception as exc:
-            logger.warning("OpenAI TTS тоже недоступен: %s", exc)
-            return None
-        result = TtsResult(audio, "mp3", 24000, float(cost or 0.0), "openai")
-        self.cache.put(key, result)
-        return result
+        return None
 
     def stats(self) -> dict[str, float | int | str]:
         return {
@@ -313,6 +304,31 @@ class SileroTts:
             "queue": self._inflight,
             "dropped": self.dropped,
         }
+
+
+_singleton: SileroTts | None = None
+_singleton_lock = threading.Lock()
+
+
+def get_tts() -> SileroTts:
+    """Один экземпляр Silero на процесс: WS-звонок и Telegram-бот делят модель и кэш."""
+    global _singleton
+    if _singleton is None:
+        with _singleton_lock:
+            if _singleton is None:
+                _singleton = SileroTts(
+                    model_id=vc.SILERO_MODEL_ID,
+                    fallback_model_id=vc.SILERO_FALLBACK_MODEL_ID,
+                    sample_rate=vc.SILERO_SAMPLE_RATE,
+                    workers=vc.SILERO_WORKERS,
+                    queue=vc.SILERO_QUEUE,
+                    threads=vc.SILERO_THREADS,
+                    cache_mb=vc.TTS_CACHE_MB,
+                    max_chars=vc.TTS_MAX_CHARS,
+                    timeout=vc.TTS_TIMEOUT,
+                    enabled=True,
+                )
+    return _singleton
 
 
 def pcm16_seconds(pcm: bytes, sample_rate: int) -> float:

@@ -7,6 +7,7 @@ FROM python:3.12-slim
 
 # - tesseract-ocr + rus/eng — распознавание текста со сканов учебников
 # - poppler-utils — pdf2image конвертирует страницы PDF в картинки (pdftoppm)
+# - ffmpeg — OGG/Opus ↔ PCM для голосовых сообщений и ответов Silero
 # - curl — healthcheck контейнера
 # - libfontconfig1 — нужен skia-canvas (PDF презентаций в админке, «Стенд презентаций»)
 # Повторы при скачивании: DNS сборщика Timeweb периодически не отвечает, одна
@@ -16,6 +17,7 @@ RUN apt-get -o Acquire::Retries=5 update && apt-get -o Acquire::Retries=5 instal
         tesseract-ocr-rus \
         tesseract-ocr-eng \
         poppler-utils \
+        ffmpeg \
         curl \
         libfontconfig1 \
     && rm -rf /var/lib/apt/lists/*

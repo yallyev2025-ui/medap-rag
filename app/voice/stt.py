@@ -5,8 +5,9 @@ Groq `whisper-large-v3-turbo`: дешевле OpenAI в 9 раз ($0,04/час �
 окна ровно по 10 секунд с перекрытием 0,4 с, хвост отправляется сразу после конца
 реплики, а стыки склеиваются по словам (LCS), без дублей.
 
-Если ключа Groq нет или сервис ответил 429/5xx после повторов — прозрачный откат на
-прежний OpenAI Whisper: разговор не прерывается, меняется только цена и качество.
+Если ключа Groq нет или сервис ответил 429/5xx после повторов — просим повторить.
+Платного OpenAI-отката больше нет (решение владельца 07.12.2026): лучше честная
+просьба, чем незаметный расход.
 
 Чистые функции (склейка, дедупликация, нарезка окон) проверяются без сети.
 """
@@ -227,26 +228,11 @@ class GroqStt:
         return str(body.get("text") or "")
 
 
-async def transcribe_with_fallback(
-    groq: GroqStt,
-    pcm: bytes,
-    sample_rate: int,
-    hint: str,
-    fallback,
-    *,
-    tail: bool = False,
-) -> SttResult:
-    """Groq → OpenAI Whisper. `fallback` — `llm.transcribe` (асинхронная функция)."""
-    if groq.enabled:
-        try:
-            return await groq.transcribe(pcm, sample_rate, hint, tail=tail)
-        except SttError as exc:
-            logger.warning("Groq STT недоступен, перехожу на OpenAI: %s", exc)
-    if fallback is None:
-        raise SttError("Распознавание недоступно")
-    text = await fallback(wav_bytes(pcm, sample_rate), "call.wav", hint)
-    seconds = pcm_duration(pcm, sample_rate)
-    return SttResult(clean_text(text), "openai", seconds, max(0.0, math.ceil(seconds)), seconds / 60 * 0.006)
+async def transcribe_groq_only(groq: GroqStt, pcm: bytes, sample_rate: int, hint: str, *, tail: bool = False) -> SttResult:
+    """Только Groq: платного OpenAI-отката больше нет (решение владельца 07.12.2026)."""
+    if not groq.enabled:
+        raise SttError("Распознавание недоступно: GROQ_API_KEY не задан")
+    return await groq.transcribe(pcm, sample_rate, hint, tail=tail)
 
 
 def silence(pcm: bytes, threshold: float = 0.01) -> bool:

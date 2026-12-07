@@ -199,9 +199,17 @@ async def evaluate_oral(
     неразборчивая запись — честная просьба перезаписать, а не угадывание
     содержания по обрывкам."""
     try:
-        transcript = await llm.transcribe(audio_bytes, filename=filename)
+        from app.voice.bot_audio import transcribe_any
+        from config import settings
+
+        transcript = await transcribe_any(audio_bytes, settings.GROQ_API_KEY)
     except llm.LLMError:
         logger.exception("Oral evaluation: STT недоступен")
+        result = _empty_result("Не удалось распознать голосовой ответ — перезапиши, пожалуйста.")
+        result.transcript = None
+        return result
+    except Exception:
+        logger.exception("Oral evaluation: STT (Groq) недоступен")
         result = _empty_result("Не удалось распознать голосовой ответ — перезапиши, пожалуйста.")
         result.transcript = None
         return result

@@ -599,17 +599,19 @@ _speech_cache: dict[str, tuple[bytes, float]] = {}
 
 @router.get("/voice/voices")
 async def voice_voices() -> dict[str, Any]:
-    """Голоса, из которых выбирает студент (OpenAI TTS)."""
-    return {"voices": list(llm.TTS_VOICES), "default": settings.TTS_DEFAULT_VOICE, "provider": settings.TTS_PROVIDER}
+    """Голоса, из которых выбирает студент (Silero TTS; OpenAI в голосе не используем)."""
+    return {"voices": list(llm.TTS_VOICES), "default": settings.TTS_DEFAULT_VOICE, "provider": "silero"}
 
 
 @router.post("/voice/speak", response_model=SpeakResponse)
 async def voice_speak(payload: SpeakRequest, request: Request) -> SpeakResponse:
     """Озвучить текст ответа: разметка и ссылки убираются, сокращения раскрываются, длинное режется по абзацам.
-    Одинаковый текст с тем же голосом повторно не синтезируется (кэш)."""
+    Одинаковый текст с тем же голосом повторно не синтезируется (кэш). Звук — Silero (WAV), без OpenAI."""
     import hashlib
 
+    from app.voice.stt import wav_bytes
     from app.voice.text import prepare_for_speech, split_for_speech
+    from app.voice.tts import get_tts
 
     rate_limiter.check(payload.context.userId)
     spoken = prepare_for_speech(payload.text)
@@ -619,31 +621,35 @@ async def voice_speak(payload: SpeakRequest, request: Request) -> SpeakResponse:
         raise HTTPException(status_code=400, detail="Ответ слишком длинный для озвучки")
     voice = payload.voice if payload.voice in llm.TTS_VOICES else settings.TTS_DEFAULT_VOICE
     speed = min(max(payload.speed, 0.75), 1.5)
-    key = hashlib.sha256(f"{voice}|{speed}|{spoken}".encode()).hexdigest()
+    key = hashlib.sha256(f"silero|{voice}|{speed}|{spoken}".encode()).hexdigest()
     parts = split_for_speech(spoken, settings.TTS_MAX_CHARS)
     if key in _speech_cache:
         audio, usd = _speech_cache[key]
-        return SpeakResponse(audioBase64=base64.b64encode(audio).decode(), mimeType="audio/mpeg", chars=len(spoken), costUsd=0.0, voice=voice, cached=True, parts=len(parts))
+        return SpeakResponse(audioBase64=base64.b64encode(audio).decode(), mimeType="audio/wav", chars=len(spoken), costUsd=0.0, voice=voice, cached=True, parts=len(parts))
     with request_context(user_id=payload.context.userId, channel="api", workflow="TEXT_TO_SPEECH"):
         chunks: list[bytes] = []
-        total = 0.0
+        tts = get_tts()
+        sample_rate = tts.sample_rate
         try:
             for part in parts:
-                audio, usd = await llm.synthesize(part, voice, speed)
-                chunks.append(audio)
-                total += usd
-        except llm.LLMError as exc:
-            raise HTTPException(status_code=502, detail=str(exc)) from exc
-    audio = b"".join(chunks)  # mp3-кадры склеиваются подряд без потери воспроизведения
+                result = await tts.synth(part, voice, speed)
+                if result is not None:
+                    chunks.append(result.audio)
+                    sample_rate = result.sample_rate
+        except Exception as exc:
+            raise HTTPException(status_code=502, detail="Озвучка недоступна — ответ останется текстом") from exc
+    if not chunks:
+        raise HTTPException(status_code=502, detail="Озвучка недоступна — ответ останется текстом")
+    audio = wav_bytes(b"".join(chunks), sample_rate)  # PCM16 → WAV, браузер играет без ffmpeg
     if len(_speech_cache) >= settings.TTS_CACHE_ITEMS:
         _speech_cache.pop(next(iter(_speech_cache)))
-    _speech_cache[key] = (audio, total)
-    return SpeakResponse(audioBase64=base64.b64encode(audio).decode(), mimeType="audio/mpeg", chars=len(spoken), costUsd=total, voice=voice, cached=False, parts=len(parts))
+    _speech_cache[key] = (audio, 0.0)
+    return SpeakResponse(audioBase64=base64.b64encode(audio).decode(), mimeType="audio/wav", chars=len(spoken), costUsd=0.0, voice=voice, cached=False, parts=len(parts))
 
 
 @router.post("/voice/transcribe", response_model=TranscribeResponse)
 async def voice_transcribe(payload: TranscribeRequest, request: Request) -> TranscribeResponse:
-    """Распознать речь с микрофона сайта (Whisper). Размер ограничен, как у устного ответа."""
+    """Распознать речь с микрофона сайта (Groq). Размер ограничен, как у устного ответа. Без платного OpenAI."""
     rate_limiter.check(payload.context.userId)
     try:
         audio = base64.b64decode(payload.audioBase64, validate=True)
@@ -653,9 +659,11 @@ async def voice_transcribe(payload: TranscribeRequest, request: Request) -> Tran
         raise HTTPException(status_code=400, detail=f"Запись больше {settings.ORAL_MAX_AUDIO_MB} МБ")
     with request_context(user_id=payload.context.userId, channel="api", workflow="SPEECH_TO_TEXT"):
         try:
-            text = await llm.transcribe(audio, payload.filename, hint=payload.hint)
-        except llm.LLMError as exc:
-            raise HTTPException(status_code=502, detail=str(exc)) from exc
+            from app.voice.bot_audio import transcribe_any
+
+            text = await transcribe_any(audio, settings.GROQ_API_KEY, payload.hint or "")
+        except Exception as exc:
+            raise HTTPException(status_code=502, detail="Не удалось распознать речь — повторите запись") from exc
     return TranscribeResponse(text=text)
 
 

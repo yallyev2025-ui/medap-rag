@@ -108,11 +108,13 @@ class VoiceSession:
         self.vad = SileroVad(vc.VAD_THRESHOLD, sample_rate)
         self.energy = not self.vad.ready
         self.end_silence = vc.ENDPOINT_EXAM_MS if self.mode == "exam" else vc.ENDPOINT_TALK_MS
+        self.max_speech_s = vc.MAX_SPEECH_EXAM_SECONDS if self.mode == "exam" else vc.MAX_SPEECH_SECONDS
         self.endpointer = Endpointer(
             end_silence_ms=self.end_silence,
             min_speech_ms=vc.VAD_MIN_SPEECH_MS,
-            max_speech_ms=int(vc.MAX_SPEECH_SECONDS * 1000),
+            max_speech_ms=int(self.max_speech_s * 1000),
         )
+        self._speech_cap = int(self.max_speech_s * sample_rate * 2 * 1.25)
         self._frame = bytearray()
         self._frame_bytes = int(sample_rate * 32 / 1000) * 2
         self._ring: deque[bytes] = deque()
@@ -128,6 +130,7 @@ class VoiceSession:
         self._window_tasks: set[asyncio.Task] = set()
         self._last_stt_ms = 0.0
         self._bytes_in = 0
+        self._end_reason = "vad"
         self._emo_total = 0
         self._emo_invalid = 0
         self._ctx: Any = None
@@ -227,6 +230,9 @@ class VoiceSession:
                     self.mode = message.mode
                     self.end_silence = vc.ENDPOINT_EXAM_MS if self.mode == "exam" else vc.ENDPOINT_TALK_MS
                     self.endpointer.end_silence_ms = self.end_silence
+                    self.max_speech_s = vc.MAX_SPEECH_EXAM_SECONDS if self.mode == "exam" else vc.MAX_SPEECH_SECONDS
+                    self.endpointer.max_speech_ms = int(self.max_speech_s * 1000)
+                    self._speech_cap = int(self.max_speech_s * self.sample_rate * 2 * 1.25)
                 self.persona = persona_of(message.persona)
                 if message.subject:
                     self.subject = message.subject[:120]
@@ -311,8 +317,9 @@ class VoiceSession:
         if self.endpointer.active:
             self._speech.extend(frame)
             self._maybe_window()
-            if len(self._speech) > self._window_size * 4:
-                # Страховка от утечки: буфер не должен расти бесконечно.
+            if len(self._speech) > self._speech_cap:
+                # Страховка от утечки: буфер не должен расти бесконечно. В экзамене
+                # потолок — 12,5 минут речи, обычный разговор — 30 секунд.
                 await self._end_speech("overflow")
         if event == "start":
             await self._begin_speech()
@@ -345,6 +352,7 @@ class VoiceSession:
         await self._set_state("listening")
 
     async def _end_speech(self, how: str) -> None:
+        self._end_reason = how
         self._capturing = False
         self.endpointer.active = False
         self.endpointer.reset()
@@ -442,6 +450,8 @@ class VoiceSession:
         metrics.set("stt_ms", round(self._last_stt_ms))
         metrics.set("vad_end_ms", self.end_silence)
         metrics.set("bytes_in", self._bytes_in)
+        metrics.set("explain_style", self.explain_style)
+        metrics.set("end_reason", self._end_reason)
         self._emo_total = 0
         self._emo_invalid = 0
         await self._set_state("thinking")
@@ -470,6 +480,8 @@ class VoiceSession:
             if self.first_turn:
                 form["first"] = "1"
                 self.first_turn = False
+        # Стиль и режим — на сервер сайта: конспект и роль агента A выбираются там (этап 3b).
+        form["explainStyle"] = self.explain_style
 
         said: list[str] = []
         seq = 0
@@ -562,10 +574,15 @@ class VoiceSession:
         said.append(clean)
         if self._cancelled_turn == turn_id:
             return seq
-        result = await self.tts.synth(clean, self.persona.voice, self.persona.rate, llm=self.llm, openai_voice=self.persona.openai_voice)
+        result = await self.tts.synth(clean, self.persona.voice, self.persona.rate)
         if result is None:
             return seq
         metrics.mark("first_audio" if "first_audio" not in metrics.marks else f"audio_{seq}")
+        if "agent_a_first_ms" not in metrics.data:
+            # Первый звук агента A: конспект уже загружен, поиск не ждём.
+            first = round(metrics.marks.get("first_audio", 0))
+            metrics.set("agent_a_first_ms", first)
+            metrics.set("tts_first_ms", first)
         await self._set_state("speaking")
         duration_ms = int(len(result.audio) / 2 / result.sample_rate * 1000) if result.fmt == "pcm16" else 0
         await self._send(
