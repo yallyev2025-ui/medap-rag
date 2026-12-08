@@ -15,6 +15,9 @@ STT_TIMEOUT_TAIL = 15.0
 # Окно = минимальная тарифицируемая длина Groq (10 с); перекрытие только для стыков.
 STT_WINDOW_SECONDS = 10.0
 STT_OVERLAP_SECONDS = 0.4
+# Fal Whisper (этап 8): тот же ключ, что у картинок, отдельный не нужен.
+FAL_STT_MODEL = "fal-ai/whisper"
+FAL_STT_TIMEOUT = 20.0
 
 # --- VAD и конец реплики -------------------------------------------------------
 VAD_THRESHOLD = 0.5

@@ -526,6 +526,8 @@ class VoiceSession:
                                     "answers": self.exam_state["answers"],
                                     "followups": self.exam_state["followups"],
                                     "score": event.get("score"),
+                                    "missed": event.get("missed"),
+                                    "fix": event.get("fix"),
                                     "turnId": turn_id,
                                 }
                             )
@@ -606,7 +608,8 @@ class VoiceSession:
         return seq
 
 
-def make_stt() -> stt_mod.GroqStt:
-    from config import settings
+def make_stt():
+    """Распознавание: Fal на уже подключённом ключе картинок, иначе Groq."""
+    from app.voice.fal_stt import make_fal_or_groq
 
-    return stt_mod.GroqStt(settings.GROQ_API_KEY)
+    return make_fal_or_groq()

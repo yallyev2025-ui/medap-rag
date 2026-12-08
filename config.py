@@ -154,8 +154,13 @@ class Settings(BaseSettings):
     # HTTP-путь (MediaRecorder → /api/call/hear → /api/call/turn). Старый путь остаётся
     # рабочим всегда: это и есть откат, для него не нужен деплой.
     # Всё остальное (модели, таймауты, пороги, лимиты) — константы в app/voice/config.py.
-    VOICE_V2: bool = False
+    # Голос v2 включён по умолчанию: эндпоинт всё равно требует подписанный токен.
+    # Аварийный выключатель — VOICE_V2=0.
+    VOICE_V2: bool = True
     # Ключ Groq: только на сервере. Пусто — распознавание идёт прежним OpenAI Whisper.
+    # Распознавание: auto — Fal, если есть IMAGE_API_KEY, иначе Groq.
+    # Явно: STT_PROVIDER=fal | groq.
+    STT_PROVIDER: str = "auto"
     GROQ_API_KEY: str = ""
 
     # МБ — устный ответ короткий, а тарификация у Whisper по минутам аудио, а не

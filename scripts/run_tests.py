@@ -39,6 +39,7 @@ SCRIPT_MODULES = [
     "scripts.test_waiting_content",
     "scripts.test_voice_text",
     "scripts.test_voice_v2",
+    "scripts.test_fal_stt",
     "scripts.test_voice_bot",
     "scripts.test_exam_logic",
     "scripts.test_exam_bot",

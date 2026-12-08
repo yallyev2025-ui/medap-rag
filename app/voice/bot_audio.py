@@ -11,7 +11,7 @@ from __future__ import annotations
 import asyncio
 import logging
 
-from app.voice.stt import GroqStt, SttError
+from app.voice.stt import SttError
 
 logger = logging.getLogger(__name__)
 
@@ -55,17 +55,20 @@ async def pcm_to_ogg(pcm: bytes, rate: int = TTS_RATE) -> bytes:
     )
 
 
-async def transcribe_ogg(data: bytes, api_key: str, hint: str = "") -> str:
-    """Распознать голосовое сообщение Groq. Без ключа — понятная ошибка, без OpenAI."""
-    if not api_key:
-        raise SttError("GROQ_API_KEY не задан: распознавание речи выключено")
+async def transcribe_ogg(data: bytes, api_key: str = "", hint: str = "") -> str:
+    """Распознать голосовое сообщение: Fal (ключ картинок) или Groq. Без OpenAI."""
+    from app.voice.fal_stt import make_fal_or_groq
+
+    stt = make_fal_or_groq()
+    if not stt.enabled:
+        raise SttError("Распознавание речи не настроено: нет IMAGE_API_KEY и GROQ_API_KEY")
     pcm = await ogg_to_pcm(data)
     if not pcm:
         return ""
-    result = await GroqStt(api_key).transcribe(pcm, PCM_RATE, hint)
+    result = await stt.transcribe(pcm, PCM_RATE, hint)
     return result.text
 
 
-async def transcribe_any(data: bytes, api_key: str, hint: str = "") -> str:
-    """Любой аудиофайл (OGG, WAV, MP3) → текст через Groq. Тот же путь, что у звонка."""
+async def transcribe_any(data: bytes, api_key: str = "", hint: str = "") -> str:
+    """Любой аудиофайл (OGG, WAV, MP3) → текст. Тот же путь, что у звонка."""
     return await transcribe_ogg(data, api_key, hint)

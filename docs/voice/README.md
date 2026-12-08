@@ -11,7 +11,7 @@ Groq STT, локальный Silero TTS, эмоции и персонажи. С�
 Браузер (AudioWorklet, PCM16 16 кГц)
   → WS wss://<rag>/voice/ws?t=<токен>&mode=&persona=
       ├─ Silero VAD → границы реплики, pre/post-roll
-      ├─ Groq whisper-large-v3-turbo (окна 10 с, LCP-склейка), без платного OpenAI
+      ├─ распознавание: Fal whisper (IMAGE_API_KEY) или Groq, без OpenAI
       └─ POST <site>/api/call/turn  (tts=off)
             └─ существующая логика диалога/экзамена/оценки (Next)
       ← NDJSON: say / heard / exam / done
@@ -42,17 +42,19 @@ Groq STT, локальный Silero TTS, эмоции и персонажи. С�
 
 ## Включение
 
+Новых адресов вписывать не нужно.
+
 1. На `medap-rag`:
-   - `VOICE_V2=1`
-   - `GROQ_API_KEY=…` (обязателен для STT: платного OpenAI-отката больше нет)
+   - `VOICE_V2=1` (по умолчанию уже 1; `0` — откат)
+   - `IMAGE_API_KEY` (Fal, тот же ключ, что у картинок) **или** `GROQ_API_KEY`
+   - `SLIDES_SITE_URL` и `SERVICE_TOKEN` — как раньше
 2. На сайте (`apps/web`):
-   - `MEDAP_VOICE_V2=1`
-   - `MEDAP_VOICE_WS_URL=wss://<rag-host>` (CSP `connect-src` добавится сам)
+   - `MEDAP_RAG_API_URL` уже задан — из него берётся `wss://…/voice/ws`
+   - `MEDAP_VOICE_V2=0` — только аварийный выключатель
 3. Проверить, что `wss://…/voice/ws` открывается снаружи (прокси/сертификат).
 
-Откат: `MEDAP_VOICE_V2=0` на сайте (мгновенно, без деплоя кода — переменная
-читается на старте процесса Next; при изменении нужен перезапуск контейнера).
-Полный откат: `VOICE_V2=0` на сервере.
+Откат: `MEDAP_VOICE_V2=0` на сайте (старый звонок) или `VOICE_V2=0` на сервере
+(WS-эндпоинт закрывается).
 
 ## Ограничения этой итерации
 
