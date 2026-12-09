@@ -70,9 +70,14 @@ def _site_url(settings) -> str:
 
 def status() -> dict[str, object]:
     """Готовность голоса для /ready: включён ли путь и загружена ли модель (без загрузки по требованию)."""
+    try:
+        stt = make_stt().status()
+    except Exception as exc:  # не даём /ready упасть из-за настроек распознавания
+        stt = {"provider": "?", "enabled": False, "error": str(exc)[:200]}
     return {
         "enabled": bool(_settings().VOICE_V2),
         "tts": get_tts().stats(),
+        "stt": stt,
         "sessions": _active,
     }
 

@@ -1,12 +1,14 @@
-"""Распознавание речи через Fal (fal-ai/whisper).
+"""Распознавание речи через Fal (fal-ai/whisper) с запасным Groq.
 
 Зачем: у владельца уже подключён ключ Fal для картинок (`IMAGE_API_KEY`),
 отдельный ключ покупать не нужно. Groq остаётся запасным. Ключ только на
 бэкенде, в браузер не попадает.
 
 Fal принимает не поток, а готовый файл: 10-секундное окно PCM превращается в
-WAV и уходит data-URL. Поэтому задержка чуть выше, чем у Groq, зато цена и
-доступность — на уже оплаченном ключе.
+WAV. Отдаём его двумя способами: data-URL (быстро, но не всякий прокси/модель
+принимает такой «адрес») и загрузкой в хранилище Fal с обычной ссылкой. Если
+первый способ отвергнут — второй всё равно сработает, и звонок не превратится
+в «не расслышал».
 """
 
 from __future__ import annotations
@@ -21,12 +23,20 @@ from app.voice.stt import SttError, SttResult, clean_text, wav_bytes
 logger = logging.getLogger(__name__)
 
 FAL_WHISPER = "fal-ai/whisper"
+# Официальный адрес загрузки файлов fal (используется их же клиентом).
+FAL_STORAGE_INITIATE = "https://rest.alpha.fal.ai/storage/upload/initiate"
+
+
+class FalAccessError(SttError):
+    """Ключ не принят: повторять бессмысленно, второй способ не поможет."""
 
 
 class FalStt:
     """Клиент Fal Whisper с той же подписью, что у GroqStt."""
 
-    def __init__(self, api_key: str, base_url: str = "https://fal.run", model: str = FAL_WHISPER, timeout: float = 20.0) -> None:
+    name = "fal"
+
+    def __init__(self, api_key: str, base_url: str = "https://fal.run", model: str = FAL_WHISPER, timeout: float = 25.0) -> None:
         self.api_key = api_key
         self.base_url = base_url.rstrip("/")
         self.model = model
@@ -43,9 +53,7 @@ class FalStt:
             return SttResult("", "fal", 0.0, 0.0, 0.0)
         seconds = len(pcm) / 2 / sample_rate if sample_rate else 0.0
         wav = wav_bytes(pcm, sample_rate)
-        data_url = "data:audio/wav;base64," + base64.b64encode(wav).decode("ascii")
-        payload = {
-            "audio_url": data_url,
+        payload: dict[str, object] = {
             "task": "transcribe",
             "language": language,
             "chunk_level": "none",
@@ -53,40 +61,130 @@ class FalStt:
         }
         if hint:
             payload["prompt"] = hint[:400]
-        last: Exception | None = None
-        for delay in (0.2, 0.8):
-            started = time.monotonic()
-            try:
-                text = await self._post(payload)
-                return SttResult(clean_text(text), "fal", seconds, max(0.0, seconds), 0.0)
-            except Exception as exc:
-                last = exc
-                logger.warning("Fal STT: попытка не удалась (%.1f с): %s", time.monotonic() - started, exc)
-                import asyncio
 
-                await asyncio.sleep(delay)
-        raise SttError(str(last or "Fal STT недоступен"))
+        problems: list[str] = []
+        # 1) data-URL: один запрос, самый быстрый путь.
+        data_url = "data:audio/wav;base64," + base64.b64encode(wav).decode("ascii")
+        try:
+            text = await self._request({**payload, "audio_url": data_url})
+            return self._result(text, seconds)
+        except FalAccessError:
+            raise
+        except Exception as exc:
+            problems.append(f"data-url: {exc}")
+            logger.warning("Fal STT: data-URL не принят: %s", exc)
 
-    async def _post(self, payload: dict[str, object]) -> str:
+        # 2) Загрузка файла в хранилище Fal и обычная ссылка.
+        try:
+            url = await self._upload(wav)
+            text = await self._request({**payload, "audio_url": url})
+            return self._result(text, seconds)
+        except FalAccessError:
+            raise
+        except Exception as exc:
+            problems.append(f"upload: {exc}")
+            logger.warning("Fal STT: загрузка файла не удалась: %s", exc)
+
+        raise SttError("; ".join(problems)[:400])
+
+    def _result(self, text: str, seconds: float) -> SttResult:
+        return SttResult(clean_text(text), "fal", seconds, max(0.0, seconds), 0.0)
+
+    async def _request(self, payload: dict[str, object]) -> str:
         import httpx
 
         headers = {"Authorization": f"Key {self.api_key}", "Content-Type": "application/json"}
+        started = time.monotonic()
         async with httpx.AsyncClient(timeout=self.timeout) as client:
             response = await client.post(f"{self.base_url}/{self.model}", headers=headers, json=payload)
+        if response.status_code in (401, 403):
+            raise FalAccessError(f"Fal {response.status_code}: ключ не принят")
         if response.status_code >= 400:
             raise SttError(f"Fal {response.status_code}: {response.text[:200]}")
         body = response.json()
-        return str(body.get("text") or "")
+        text = str(body.get("text") or "")
+        logger.info("Fal STT: %.1f с, символов %d", time.monotonic() - started, len(text))
+        return text
+
+    async def _upload(self, wav: bytes) -> str:
+        """Файл → ссылка fal-cdn. Нужна, если модель не принимает data-URL."""
+        import httpx
+
+        headers = {"Authorization": f"Key {self.api_key}"}
+        async with httpx.AsyncClient(timeout=self.timeout) as client:
+            init = await client.post(
+                FAL_STORAGE_INITIATE,
+                params={"storage_type": "fal-cdn-v3"},
+                headers={**headers, "Content-Type": "application/json"},
+                json={"content_type": "audio/wav", "file_name": "call.wav"},
+            )
+            if init.status_code in (401, 403):
+                raise FalAccessError(f"Fal storage {init.status_code}: ключ не принят")
+            if init.status_code >= 400:
+                raise SttError(f"Fal storage {init.status_code}: {init.text[:200]}")
+            data = init.json()
+            upload_url = str(data.get("upload_url") or "")
+            file_url = str(data.get("file_url") or "")
+            if not upload_url or not file_url:
+                raise SttError("Fal storage не вернул адреса загрузки")
+            put = await client.put(upload_url, content=wav, headers={"Content-Type": "audio/wav"})
+            if put.status_code >= 400:
+                raise SttError(f"Fal upload {put.status_code}: {put.text[:200]}")
+            return file_url
+
+
+class FallbackStt:
+    """Цепочка провайдеров: пробуем по порядку, отдаём первый непустой результат.
+
+    Пустой текст — не сбой: тишину и шум распознавание честно вернёт пустым, и
+    второй провайдер не нужен. Сбой (сеть, 5xx, таймаут) — повод для запасного.
+    """
+
+    def __init__(self, *providers: object) -> None:
+        self.providers = [p for p in providers if p is not None and getattr(p, "enabled", False)]
+
+    @property
+    def names(self) -> list[str]:
+        return [str(getattr(p, "name", "?")) for p in self.providers]
+
+    @property
+    def name(self) -> str:
+        return "→".join(self.names) or "none"
+
+    @property
+    def enabled(self) -> bool:
+        return bool(self.providers)
+
+    def status(self) -> dict[str, object]:
+        return {"provider": self.name, "enabled": self.enabled, "chain": self.names}
+
+    async def transcribe(self, pcm: bytes, sample_rate: int = 16000, hint: str = "", *, tail: bool = False, language: str = "ru") -> SttResult:
+        last: Exception | None = None
+        for provider in self.providers:
+            try:
+                return await provider.transcribe(pcm, sample_rate, hint, tail=tail, language=language)  # type: ignore[attr-defined]
+            except Exception as exc:
+                last = exc
+                logger.warning("STT %s не удался: %s", getattr(provider, "name", "?"), exc)
+        raise SttError(str(last or "Распознавание речи не настроено"))
 
 
 def make_fal_or_groq():
-    """Автовыбор: Fal при наличии ключа картинок, иначе Groq."""
+    """Автовыбор с откатом: Fal (ключ картинок) → Groq, или наоборот, если задан провайдер."""
     from config import settings
     from app.voice.stt import GroqStt
 
     provider = (settings.STT_PROVIDER or "auto").strip().lower()
-    if provider == "groq" and settings.GROQ_API_KEY:
-        return GroqStt(settings.GROQ_API_KEY)
-    if settings.IMAGE_API_KEY:
-        return FalStt(settings.IMAGE_API_KEY, settings.IMAGE_BASE_URL, vc.FAL_STT_MODEL, vc.FAL_STT_TIMEOUT)
-    return GroqStt(settings.GROQ_API_KEY)
+    fal = FalStt(settings.IMAGE_API_KEY, settings.IMAGE_BASE_URL, vc.FAL_STT_MODEL, vc.FAL_STT_TIMEOUT) if settings.IMAGE_API_KEY else None
+    groq = GroqStt(settings.GROQ_API_KEY) if settings.GROQ_API_KEY else None
+    if provider == "groq":
+        chain = [groq, fal]
+    elif provider == "fal":
+        chain = [fal, groq]
+    else:
+        chain = [fal, groq]
+    known = [p for p in chain if p is not None]
+    if not known:
+        # Понятная ошибка вместо тишины: в сессии это станет «распознавание недоступно».
+        return FallbackStt(GroqStt(""))
+    return FallbackStt(*known)

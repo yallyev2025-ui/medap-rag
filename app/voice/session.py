@@ -29,7 +29,7 @@ from app.voice import emotions, protocol, stt as stt_mod
 from app.voice import config as vc
 from app.voice.metrics import TurnMetrics
 from app.voice.store import SessionStore, Snapshot
-from app.voice.vad import Endpointer, SileroVad
+from app.voice.vad import Endpointer, SileroVad, rms as pcm_rms
 from app.observability.context import request_context
 
 logger = logging.getLogger(__name__)
@@ -104,6 +104,7 @@ class VoiceSession:
         self.exam_session: str | None = None
         self.exam_state: dict[str, object] = {"answers": [], "followups": 0}
         self.first_turn = False
+        self.greeted = False
 
         self.vad = SileroVad(vc.VAD_THRESHOLD, sample_rate)
         self.energy = not self.vad.ready
@@ -129,6 +130,7 @@ class VoiceSession:
         self._window_seq = 0
         self._window_tasks: set[asyncio.Task] = set()
         self._last_stt_ms = 0.0
+        self._last_speech_rms = 0.0
         self._bytes_in = 0
         self._end_reason = "vad"
         self._emo_total = 0
@@ -154,6 +156,7 @@ class VoiceSession:
 
     async def hello(self) -> None:
         self._restore()
+        status = getattr(self.stt, "status", None)
         await self._send(
             {
                 "t": "session",
@@ -163,6 +166,9 @@ class VoiceSession:
                 "mode": self.mode,
                 "history": self.history[-vc.HISTORY_TURNS:],
                 "sampleRate": self.sample_rate,
+                # Клиенту — только имя провайдера и включён ли он: по этому
+                # видно, настроено ли распознавание, без доступа к логам.
+                "stt": status() if callable(status) else {"provider": getattr(self.stt, "name", "?"), "enabled": bool(getattr(self.stt, "enabled", True))},
             }
         )
 
@@ -216,6 +222,61 @@ class VoiceSession:
         ctx.__enter__()
         self._ctx = ctx
 
+    async def _greet(self) -> None:
+        """Короткое приветствие до первого вопроса: текст, эмоция, жест и звук.
+
+        Это не ход LLM: одна готовая фраза. Приветствие не повторяется при
+        переподключении (там `resume`) и при смене персонажа в середине
+        разговора (история уже не пустая).
+        """
+        if self.greeted or self.history:
+            return
+        self.greeted = True
+        text = vc.greeting_for(self.mode)
+        turn = self.turn_id
+        await self._send(
+            {
+                "t": "emotion",
+                "emotion": "joy",
+                "intensity": 0.7,
+                "style": "warm",
+                "gesture": "wave",
+                "atChar": 0,
+                "turnId": turn,
+            }
+        )
+        await self._send({"t": "sentence", "text": text, "seq": 1, "turnId": turn, "part": "greeting"})
+        self.history.append({"role": "assistant", "text": text})
+        self.history = self.history[-vc.HISTORY_TURNS:]
+        self._save()
+        result = None
+        try:
+            result = await self.tts.synth(text, self.persona.voice, self.persona.rate)
+        except Exception as exc:
+            # Без озвучки приветствие всё равно видно и машет — это не сбой звонка.
+            logger.warning("Приветствие без звука: %s", exc)
+        if result is not None:
+            await self._set_state("speaking")
+            duration_ms = int(len(result.audio) / 2 / result.sample_rate * 1000) if result.fmt == "pcm16" else 0
+            await self._send(
+                {
+                    "t": JSON_AUDIO,
+                    "seq": 1,
+                    "format": result.fmt,
+                    "sampleRate": result.sample_rate,
+                    "durationMs": duration_ms,
+                    "text": text,
+                    "turnId": turn,
+                    "provider": result.provider,
+                    "cached": result.cached,
+                }
+            )
+            for offset in range(0, len(result.audio), AUDIO_CHUNK):
+                await self._send_bytes(result.audio[offset:offset + AUDIO_CHUNK])
+            await self._send({"t": "audio_end", "seq": 1, "turnId": turn})
+        await self._send({"t": "turn_end", "turnId": turn, "reason": "done"})
+        await self._set_state("listening")
+
     # --- входящие сообщения -------------------------------------------------
     async def handle(self, message: protocol.ClientMessage) -> None:
         if message.t == "ping":
@@ -245,6 +306,10 @@ class VoiceSession:
             self._set_context()
             self._save()
             await self._set_state("listening")
+            # Приветствие — только на новом разговоре: `resume` после обрыва
+            # не должен здороваться второй раз.
+            if message.t == "start":
+                await self._greet()
             return
         if message.t == "ptt_start":
             await self._begin_speech()
@@ -361,7 +426,14 @@ class VoiceSession:
         if how == "overflow":
             speech = speech[-self._window_size:] if len(speech) > self._window_size else speech
         duration = len(speech) / 2 / self.sample_rate
+        self._last_speech_rms = pcm_rms(speech)
         if duration * 1000 < vc.VAD_MIN_SPEECH_MS:
+            return
+        if not getattr(self.stt, "enabled", True):
+            # Ключей распознавания нет: это не «вы тихо говорите», а сбой настройки.
+            # Сказать честно один раз на реплику, а не повторять «не расслышал».
+            await self._send(protocol.error("stt_unavailable", "Распознавание речи сейчас недоступно. Попробуйте позже.", retryable=True))
+            await self._set_state("listening")
             return
         if stt_mod.silence(speech):
             return
@@ -415,7 +487,7 @@ class VoiceSession:
                     result = await self.stt.transcribe(pcm, self.sample_rate, self._hint(), tail=True)
                     text = result.text
                 except Exception as exc:
-                    logger.warning("STT хвоста не удался: %s", exc)
+                    logger.warning("STT хвоста не удался (%s): %s", getattr(self.stt, "name", "?"), exc)
                     if not partials:
                         await self._send(protocol.error("stt_failed", "Не расслышал, повторите, пожалуйста.", retryable=True))
                         await self._set_state("listening")
@@ -440,14 +512,21 @@ class VoiceSession:
         self._stt_task = asyncio.create_task(worker())
 
     def _hint(self) -> str:
-        tail = self.history[-1]["text"] if self.history else ""
-        return stt_mod.hint_prompt(self.glossary, tail)
+        # Термины из прошлой реплики студента: продолжение фразы после паузы
+        # распознаётся точнее, а приветствие ассистента в подсказку не попадает.
+        tail = next((item["text"] for item in reversed(self.history) if item.get("role") == "student"), "")
+        # Предмет/тема — тоже подсказка распознаванию: без неё Whisper слышит
+        # «анемия» как «аниме». Свой глоссарий важнее, предмет — запасной.
+        glossary = self.glossary or (self.subject or "")
+        return stt_mod.hint_prompt(glossary, tail)
 
     # --- ход диалога --------------------------------------------------------
     async def _run_turn(self, text: str, turn_id: int) -> None:
         metrics = TurnMetrics(self.id, turn_id, self.mode)
         metrics.mark("text_ready")
         metrics.set("stt_ms", round(self._last_stt_ms))
+        metrics.set("stt_provider", getattr(self.stt, "name", "?"))
+        metrics.set("speech_rms", round(self._last_speech_rms, 4))
         metrics.set("vad_end_ms", self.end_silence)
         metrics.set("bytes_in", self._bytes_in)
         metrics.set("explain_style", self.explain_style)

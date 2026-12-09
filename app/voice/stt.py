@@ -176,6 +176,8 @@ def billable_seconds(seconds: float) -> float:
 class GroqStt:
     """Клиент Groq STT. Ключ только на сервере; без ключа `enabled` = False."""
 
+    name = "groq"
+
     def __init__(self, api_key: str, base_url: str = vc.STT_BASE_URL, model: str = vc.STT_MODEL, timeout: float = vc.STT_TIMEOUT, tail_timeout: float = vc.STT_TIMEOUT_TAIL) -> None:
         self.api_key = api_key
         self.base_url = base_url.rstrip("/")
@@ -235,12 +237,13 @@ async def transcribe_groq_only(groq: GroqStt, pcm: bytes, sample_rate: int, hint
     return await groq.transcribe(pcm, sample_rate, hint, tail=tail)
 
 
-def silence(pcm: bytes, threshold: float = 0.01) -> bool:
+def silence(pcm: bytes, threshold: float | None = None) -> bool:
     """Быстрая проверка «это тишина»: не отправляем шум в платный STT (в тестах и VAD-fallback)."""
+    limit = vc.STT_SILENCE_THRESHOLD if threshold is None else threshold
     count = len(pcm) // 2
     if count == 0:
         return True
     samples = array("h")
     samples.frombytes(pcm[:count * 2])
     energy = sum(abs(s) for s in samples) / count
-    return energy / 32768.0 < threshold
+    return energy / 32768.0 < limit
