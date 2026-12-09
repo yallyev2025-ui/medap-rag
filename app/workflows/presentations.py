@@ -208,6 +208,71 @@ async def _luna(system: str, user: str, max_tokens: int, json_mode: bool, images
     )
 
 
+async def _luna_stream(system: str, user: str, max_tokens: int, json_mode: bool, images: list[dict] | None = None):
+    """Поток Luna: те же сообщения и потолки, но текст отдаётся по кускам."""
+    if not settings.OPENAI_API_KEY:
+        raise RelayError("Luna не подключена: в переменных бота нет OPENAI_API_KEY")
+    content: object = user
+    if images:
+        content = [{"type": "text", "text": user}, *[{"type": "image_url", "image_url": {"url": f"data:{i['mime']};base64,{i['data']}"}} for i in images]]
+    messages = [{"role": "system", "content": system}, {"role": "user", "content": content}]
+    request = llm._build_request(OPENAI, LUNA_MODEL, messages, 0.2, max_tokens, json_mode)  # noqa: SLF001
+    client = llm._client(OPENAI)  # noqa: SLF001
+    try:
+        stream = await client.chat.completions.create(**request, stream=True)
+        async for chunk in stream:
+            choice = chunk.choices[0] if getattr(chunk, "choices", None) else None
+            delta = getattr(getattr(choice, "delta", None), "content", None) if choice is not None else None
+            if delta:
+                yield delta
+    except llm.openai.APIError as exc:
+        raise RelayError(f"OpenAI: {llm.classify_error(exc, OPENAI, request['model'])}") from exc
+
+
+async def stream(
+    model: ModelKey, step: str, system: str, user: str, max_tokens: int, json_mode: bool
+):
+    """Потоковый вызов для живого звонка: сайт получает текст по мере генерации.
+
+    Расход пишется в конце: точный usage у потоковых ответов приходит не у всех
+    провайдеров, поэтому оцениваем выход по символам (4 символа ≈ 1 токен).
+    """
+    check_request(system, user, max_tokens, step)
+    started = time.monotonic()
+    prof = SONNET_PROFILE if model == "sonnet" else dataclasses.replace(profile(OPENAI), model_id=LUNA_MODEL)
+    chars = 0
+    try:
+        if model == "sonnet":
+            result = await _sonnet(system, user, max_tokens, json_mode)
+            chars = len(result.text)
+            if result.text:
+                yield result.text
+        else:
+            async for delta in _luna_stream(system, user, max_tokens, json_mode):
+                chars += len(delta)
+                yield delta
+    except RelayError as exc:
+        # Ошибку фиксируем сразу: в finally нельзя await при закрытии генератора.
+        await record_usage(
+            task="PRESENTATION_COMPLETE",
+            profile=prof,
+            input_tokens=0,
+            cached_input_tokens=0,
+            output_tokens=max(1, chars // 4) if chars else 0,
+            latency_ms=int((time.monotonic() - started) * 1000),
+            error=str(exc)[:300],
+        )
+        raise
+    await record_usage(
+        task="PRESENTATION_COMPLETE",
+        profile=prof,
+        input_tokens=0,
+        cached_input_tokens=0,
+        output_tokens=max(1, chars // 4) if chars else 0,
+        latency_ms=int((time.monotonic() - started) * 1000),
+    )
+
+
 async def complete(
     model: ModelKey, step: str, system: str, user: str, max_tokens: int, json_mode: bool, images: list[dict] | None = None
 ) -> RelayResult:

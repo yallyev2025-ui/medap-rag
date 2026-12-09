@@ -10,6 +10,7 @@
 """
 
 import base64
+import json
 import logging
 import re
 import os
@@ -17,6 +18,7 @@ import tempfile
 from typing import Any, Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 
 from rag.priority import read_priority
@@ -44,7 +46,7 @@ from app.workflows import book_admin
 from app.workflows.sources import book_outline, fragments_from_chunks, get_figure_url, list_sources, search_figures
 from app.workflows.vision import TestSolveResult, solve_from_image, transcribe_image
 from app.workflows.presentations import MAX_OUTPUT_TOKENS as PRESENTATION_MAX_TOKENS
-from app.workflows.presentations import RelayError, complete as presentation_complete
+from app.workflows.presentations import RelayError, complete as presentation_complete, stream as presentation_stream
 from app.workflows.pubmed import PubMedResult, _SourcesUnavailable, analyze_article, search_pubmed
 from app.workflows import images as image_relay
 from app.workflows import pubmed_ru, pubmed_sources
@@ -963,6 +965,33 @@ async def presentations_complete(payload: PresentationCompleteRequest, request: 
         outputTokens=result.output_tokens,
         model=result.model,
         truncated=result.truncated,
+    )
+
+
+@router.post("/presentations/stream")
+async def presentations_stream(payload: PresentationCompleteRequest, request: Request) -> StreamingResponse:
+    """Потоковый вызов для голосового звонка: куски текста по мере генерации.
+
+    Формат — NDJSON: `{"delta": "..."}` на каждый кусок и `{"done": true}` в
+    конце (или `{"error": "..."}`). Сайт озвучивает готовые фразы сразу, не
+    дожидаясь всего ответа.
+    """
+    rate_limiter.check(payload.context.userId)
+
+    async def lines():
+        with request_context(user_id=payload.context.userId, channel="api", workflow="PRESENTATION_COMPLETE"):
+            try:
+                async for delta in presentation_stream(payload.model, payload.step, payload.system, payload.user, payload.maxTokens, payload.json_):
+                    yield json.dumps({"delta": delta}, ensure_ascii=False) + "\n"
+                yield json.dumps({"done": True}) + "\n"
+            except RelayError as exc:
+                logger.warning("Презентации (поток): %s/%s — %s", payload.model, payload.step, exc)
+                yield json.dumps({"error": str(exc)}, ensure_ascii=False) + "\n"
+
+    return StreamingResponse(
+        lines(),
+        media_type="application/x-ndjson",
+        headers={"cache-control": "no-store", "x-accel-buffering": "no"},
     )
 
 

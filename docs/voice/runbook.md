@@ -13,6 +13,8 @@
 | Распознавание | — (только Fal) | `fal-ai/whisper` на `IMAGE_API_KEY`; Groq убран 09.12.2026 |
 | Как звук уходит в Fal | — | файл: свой публичный адрес `/voice/audio/<key>.wav` (5 мин), затем v3 CDN, затем gcs; data-URL — запасной |
 | Ключ Fal (он же для картинок) | `IMAGE_API_KEY` | — |
+| Поток ответа | — | `/v1/presentations/stream` (NDJSON): фразы озвучиваются по мере генерации |
+| Конец реплики | — | ПК/телефон: PTT/тап; hands-free 0,8 с, продолжение мысли склеивается 3 с; экзамен 4 с |
 | Синтез речи | `TTS_PROVIDER=inworld/silero` | `inworld` (Inworld TTS 1.5 на Fal, голоса ru: Svetlana/Elena/Dmitry/Nikolai); Silero — запасной. Клонирование голоса через Fal недоступно — только готовые голоса |
 | Адрес сайта для `medap-rag` | `SLIDES_SITE_URL` | — |
 | Общий секрет | сайт: `MEDAP_RAG_SERVICE_TOKEN`, бот: `SERVICE_TOKEN` | должны совпадать |

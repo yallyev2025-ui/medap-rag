@@ -5,6 +5,7 @@
 арифметику PCM.
 """
 
+from app.voice import config as vc
 from app.voice import emotions, stt, tts, vad
 from app.voice import store as st_mod
 from app.voice.call_link import sign_call_token, verify_call_token
@@ -58,6 +59,11 @@ ok(plan[1][0] == int(9.6 * 16000), "шаг окна 9,6 с")
 ok(stt.silence(b"\x00\x00" * 16000), "тишина распознана")
 ok(not stt.silence(b"\x00\x40" * 16000), "громкий сигнал не считается тишиной")
 ok(stt.billable_seconds(3.2) == 10.0, "минимум тарификации 10 с")
+
+# --- режимы и конец реплики ---------------------------------------------------
+ok(vc.ENDPOINT_TALK_MS == 800, "в разговоре конец реплики ждёт 0,8 с")
+ok(vc.ENDPOINT_EXAM_MS >= 2500, "в экзамене пауза длиннее — студент думает")
+ok(vc.CONTINUATION_WINDOW_SECONDS == 3.0, "продолжение мысли склеивается 3 с")
 
 # --- endpointing --------------------------------------------------------------
 ep = vad.Endpointer(end_silence_ms=1000, min_speech_ms=250, max_speech_ms=30000)

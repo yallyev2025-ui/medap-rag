@@ -105,6 +105,8 @@ class VoiceSession:
         self.exam_state: dict[str, object] = {"answers": [], "followups": 0}
         self.first_turn = False
         self.greeted = False
+        self._recent_speech = b""
+        self._recent_at = 0.0
         # Push-to-talk: пока пробел/кнопка нажаты, реплику завершает отпускание,
         # а не тишина. На ноутбуке и ПК это единственный режим.
         self.ptt = False
@@ -428,6 +430,13 @@ class VoiceSession:
         self._window_seq = 0
         self._window_start = 0
         existing = bytes(self._speech)
+        # Продолжение мысли: если человек задумался и заговорил снова в течение
+        # нескольких секунд, склеиваем звук с прошлой репликой и распознаём
+        # целиком. Поздний старт (после окна) — уже новый вопрос.
+        if self._recent_speech and time.monotonic() - self._recent_at <= vc.CONTINUATION_WINDOW_SECONDS:
+            existing = self._recent_speech + existing
+        self._recent_speech = b""
+        self._recent_at = 0.0
         self._speech = bytearray(b"".join(self._ring) + existing)
         self._ring.clear()
         self.endpointer.active = True
@@ -458,6 +467,11 @@ class VoiceSession:
             return
         if stt_mod.silence(speech):
             return
+        if self.mode != "exam":
+            # Экзамен не склеиваем: там длинная пауза — норма, а ответ не должен
+            # терять начало. В разговоре окно 3 с закрывает «я ещё думаю».
+            self._recent_speech = speech
+            self._recent_at = time.monotonic()
         generation = self._generation
         tail_start = self._window_start
         tail = speech[tail_start:] if tail_start < len(speech) else b""
