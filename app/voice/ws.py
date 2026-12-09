@@ -23,6 +23,7 @@ from app.voice import protocol
 from app.voice.call_link import verify_call_token
 from app.voice.session import VoiceSession, make_stt
 from app.voice.tts import get_tts
+from app.voice.vad import SileroVad, status as vad_status
 
 logger = logging.getLogger(__name__)
 
@@ -82,6 +83,12 @@ async def warmup() -> None:
         logger.info("Голос v2: TTS прогрет (%s)", tts.stats())
     except Exception as exc:
         logger.warning("Голос v2: прогрев TTS не удался: %s", exc)
+    try:
+        # VAD нужен, чтобы шум и эхо не запускали реплику; энергия — только запасной путь.
+        vad = SileroVad()
+        await asyncio.to_thread(vad.load)
+    except Exception as exc:
+        logger.warning("Голос v2: Silero VAD не загрузился: %s", exc)
 
 
 def _site_url(settings) -> str:
@@ -98,6 +105,7 @@ def status() -> dict[str, object]:
         "enabled": bool(_settings().VOICE_V2),
         "tts": get_tts().stats(),
         "stt": stt,
+        "vad": vad_status(),
         "sessions": _active,
     }
 

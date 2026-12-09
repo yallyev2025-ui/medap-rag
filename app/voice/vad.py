@@ -21,6 +21,13 @@ SAMPLE_RATE = 16000
 FRAME_SAMPLES = 512  # требование Silero VAD для 16 кГц
 FRAME_MS = 32
 
+# Загрузилась ли модель хотя бы раз: по этому /ready показывает, работает
+# распознавание речи по Silero или по запасной энергии.
+_loaded = False
+
+def status() -> str:
+    return "silero" if _loaded else "not_loaded"
+
 
 @dataclass
 class Endpointer:
@@ -115,6 +122,8 @@ class SileroVad:
             model.eval()
             self._model = model
             self._torch = torch
+            global _loaded
+            _loaded = True
             logger.info("Silero VAD загружен")
             return True
         except Exception as exc:  # нет весов, нет сети, нет torch

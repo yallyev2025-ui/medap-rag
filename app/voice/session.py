@@ -387,6 +387,14 @@ class VoiceSession:
                 # потолок — 12,5 минут речи, обычный разговор — 30 секунд.
                 await self._end_speech("overflow")
         if event == "start":
+            if self.state == "speaking":
+                # Свой голос из динамика не должен обрывать ответ. Настоящее
+                # перебивание приходит командой `speech_start` от клиента,
+                # где есть порог громкости и проверка на эхо.
+                self.endpointer.reset()
+                self._capturing = False
+                self._speech.clear()
+                return
             await self._begin_speech()
         elif event == "end":
             await self._end_speech("vad")
