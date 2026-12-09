@@ -331,6 +331,8 @@ async def _ask(
     scope: Scope | None = None,
     budget_ok=None,
     output_format: str | None = None,
+    # Справка о студенте: не источник фактов, а подсказка, как объяснять
+    student_brief: str | None = None,
 ) -> AskResult:
     """Отвечает на вопрос по материалам MedAP и возвращает ответ с диагностикой.
 
@@ -736,6 +738,7 @@ async def _ask(
                 gen_question, chunks, source_type, history, task=gen_task, dialog=dialog,
                 output_format=fmt,
                 checklist=covered_titles(research) if research is not None and relevant else None,
+                student_brief=student_brief,
             )
         details["chars"] = len(generated.text if generated else "")
         details["verified"] = generated.verified if generated else None
@@ -786,6 +789,7 @@ async def _ask(
                     task=gen_task,
                     dialog=dialog,
                     output_format=fmt,
+                    student_brief=student_brief,
                 )
                 details["answered"] = not _is_refusal(retry.text)
                 if not _is_refusal(retry.text):
@@ -893,6 +897,7 @@ async def ask_grounded(
     requested_workflow: str | None = None,
     output_format: str | None = None,
     tier: str | None = None,
+    student_brief: str | None = None,
 ) -> AskResult:
     """Вариант для API: при отсутствии подтверждения — честный отказ (§15).
 
@@ -908,6 +913,7 @@ async def ask_grounded(
         requested_workflow=requested_workflow,
         output_format=output_format,
         tier=tier,
+        student_brief=student_brief,
     )
     if result.answer is None:
         result.answer = NO_CONTEXT_ANSWER

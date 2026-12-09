@@ -8,7 +8,7 @@
 
 Запуск (нужны DATABASE_URL с загруженными источниками и ключ провайдера):
 
-    python -m evals.mentor2                       # прогон по 24 случаям
+    python -m evals.mentor2                       # прогон по 50 случаям
     python -m evals.mentor2 --out evals/reports/mentor2-after.json
     python -m evals.mentor2 --compare evals/reports/mentor2-before.json
 

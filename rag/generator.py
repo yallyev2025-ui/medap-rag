@@ -516,6 +516,11 @@ CHECKLIST_INSTRUCTION = """ПЛАН ЭТОГО ОТВЕТА (проверено:
 
 Если по какому-то пункту в контексте сведений нет — не выдумывай и не подменяй его общими словами, просто не раскрывай его."""
 
+STUDENT_BRIEF_INSTRUCTION = """СПРАВКА О СТУДЕНТЕ (это не источник медицинских фактов, а подсказка, как объяснять и что важнее):
+{brief}
+
+Используй её по делу: если тема в слабых местах — раскрой её внимательнее и проверь понимание; если студент просил объяснять проще или схемами — выбери такую форму; если впереди занятие или экзамен — подчеркни самое нужное. Если просят «что учить сегодня», «составь план», «что повторить», «проверь меня» или «мой прогресс» — опирайся на справку (слабые темы, повторение, срок) и дай конкретный план или вопросы, а не общий совет. Не пересказывай справку студенту и не выдумывай по ней факты."""
+
 FAST_FORMAT_SKELETON = """ОБРАЗЕЦ ОФОРМЛЕНИЯ (только форма; содержание берётся из контекста, пустые блоки не пиши):
 
 **Определение.** Одно короткое предложение.
@@ -749,6 +754,7 @@ async def generate_answer(
     mode_override: str | None = None,
     output_format: str | None = None,
     checklist: tuple[str, ...] | None = None,
+    student_brief: str | None = None,
 ) -> GeneratedAnswer:
     """Генерирует ответ с учётом режима.
 
@@ -831,6 +837,13 @@ async def generate_answer(
     system_prompt, mode_instruction = apply_output_format(system_prompt, mode_instruction, output_format)
     if checklist:
         mode_instruction = f"{mode_instruction}\n\n{CHECKLIST_INSTRUCTION.format(items=chr(10).join('- ' + item for item in checklist))}"
+    # Память о студенте — только для учебных ответов. Клинреки ведутся по
+    # рекомендации, личные подсказки там неуместны. Это не факт для ответа,
+    # поэтому справка стоит в инструкции, а не в контексте.
+    if student_brief and not is_clinrek:
+        brief = " ".join(student_brief.split())[:1200]
+        if brief:
+            mode_instruction = f"{mode_instruction}\n\n{STUDENT_BRIEF_INSTRUCTION.format(brief=brief)}"
     if current_tier() == "fast" and not is_clinrek:
         system_prompt = f"{system_prompt}\n\n{FAST_FORMAT_SKELETON}"
 

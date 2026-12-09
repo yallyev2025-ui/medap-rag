@@ -99,6 +99,9 @@ class ChatRequest(BaseModel):
     # и сильная модель (дороже по лимиту). Пусто — прежнее поведение (маппинг по умолчанию).
     # Право на глубокий проверяет вызывающий сервис (сайт): у бота нет данных о его подписках.
     tier: Literal["fast", "deep"] | None = None
+    # Справка о студенте от сайта: слабые темы, срок, как объяснять. Не источник
+    # фактов — только подсказка для подачи, поэтому не попадает в поиск.
+    studentBrief: str | None = Field(default=None, max_length=1200)
 
 
 class Citation(BaseModel):
@@ -360,6 +363,7 @@ async def _answer(payload: ChatRequest, request: Request, forced_workflow: str |
             requested_workflow=forced_workflow or payload.workflow,
             output_format=payload.outputFormat,
             tier=payload.tier,
+            student_brief=payload.studentBrief,
         )
 
     cost_usd_total = cost_rub_total = 0.0
