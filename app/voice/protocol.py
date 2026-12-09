@@ -19,7 +19,7 @@ EXPLAIN_STYLES = ("auto", "simple", "analogy", "film", "scene", "story", "gossip
 class ClientMessage(BaseModel):
     model_config = ConfigDict(extra="ignore")
 
-    t: Literal["start", "ptt_start", "ptt_end", "speech_start", "cancel", "text", "ping", "resume"]
+    t: Literal["start", "ptt_start", "ptt_end", "speech_start", "cancel", "text", "ping", "resume", "rate"]
     # start / resume
     sampleRate: int = Field(default=16000, ge=8000, le=48000)
     mode: str = "talk"
@@ -34,6 +34,8 @@ class ClientMessage(BaseModel):
     durationMs: int = 0
     rms: float = 0.0
     at: float = 0.0
+    # rate (скорость диктора)
+    rate: float = 0.0
     # cancel
     turnId: int | None = None
     reason: Literal["barge_in", "user", "error"] = "user"

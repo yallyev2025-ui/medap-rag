@@ -85,6 +85,7 @@ class VoiceSession:
         self.mode = mode if mode in protocol.MODES else "talk"
         self.subject = subject or (claims.get("subject") if isinstance(claims.get("subject"), str) else None)
         self.persona = persona_of(persona)
+        self.rate = self.persona.rate
         self.sample_rate = sample_rate
         self.site_url = site_url.rstrip("/")
         self.stt = stt
@@ -136,6 +137,7 @@ class VoiceSession:
         self._window_tasks: set[asyncio.Task] = set()
         self._last_stt_ms = 0.0
         self._last_speech_rms = 0.0
+        self._last_transcript = ""
         self._bytes_in = 0
         self._end_reason = "vad"
         self._emo_total = 0
@@ -256,7 +258,7 @@ class VoiceSession:
         self._save()
         result = None
         try:
-            result = await self.tts.synth(text, self.persona.voice, self.persona.rate)
+            result = await self.tts.synth(text, self.persona.voice, self.rate)
         except Exception as exc:
             # Без озвучки приветствие всё равно видно и машет — это не сбой звонка.
             logger.warning("Приветствие без звука: %s", exc)
@@ -300,6 +302,7 @@ class VoiceSession:
                     self.endpointer.max_speech_ms = int(self.max_speech_s * 1000)
                     self._speech_cap = int(self.max_speech_s * self.sample_rate * 2 * 1.25)
                 self.persona = persona_of(message.persona)
+                self.rate = message.rate if 0.7 <= message.rate <= 1.4 else self.persona.rate
                 if message.subject:
                     self.subject = message.subject[:120]
                 self.exam = (message.exam or "").strip() or None
@@ -315,6 +318,11 @@ class VoiceSession:
             # не должен здороваться второй раз.
             if message.t == "start":
                 await self._greet()
+            return
+        if message.t == "rate":
+            # Скорость диктора меняется на ходу: следующий синтез уже с ней.
+            if 0.7 <= message.rate <= 1.4:
+                self.rate = message.rate
             return
         if message.t == "ptt_start":
             self.ptt = True
@@ -473,11 +481,17 @@ class VoiceSession:
             self._recent_speech = speech
             self._recent_at = time.monotonic()
         generation = self._generation
-        tail_start = self._window_start
+        whole = self.mode != "exam"
+        tail_start = 0 if whole else self._window_start
         tail = speech[tail_start:] if tail_start < len(speech) else b""
-        await self._emit_tail(generation, tail)
+        await self._emit_tail(generation, tail, whole=whole)
 
     def _maybe_window(self) -> None:
+        # В разговоре реплика короткая (до 30 с): распознаём её целиком одним
+        # куском — точнее, чем окна, и не теряем начало при медленном STT.
+        # Окна нужны только в экзамене, где ответ длится минуты.
+        if self.mode != "exam":
+            return
         while len(self._speech) - self._window_start >= self._window_size:
             window = bytes(self._speech[self._window_start:self._window_start + self._window_size])
             self._window_start += self._window_step
@@ -507,7 +521,7 @@ class VoiceSession:
         self._partials[index] = result.text
         await self._send({"t": "partial", "text": self._merged_partials().strip(), "stable": True})
 
-    async def _emit_tail(self, generation: int, pcm: bytes) -> None:
+    async def _emit_tail(self, generation: int, pcm: bytes, whole: bool = False) -> None:
         async def worker() -> None:
             text = ""
             started = time.monotonic()
@@ -520,7 +534,7 @@ class VoiceSession:
                 # всё равно покрывает последние слова, а опоздавшие окна
                 # отбрасываются по generation.
                 await asyncio.wait(pending, timeout=min(3.0, vc.STT_TIMEOUT_TAIL))
-            partials = [self._partials[i] for i in sorted(self._partials)]
+            partials = [] if whole else [self._partials[i] for i in sorted(self._partials)]
             if pcm:
                 try:
                     result = await self.stt.transcribe(pcm, self.sample_rate, self._hint(), tail=True)
@@ -548,6 +562,7 @@ class VoiceSession:
             self._partials = {}
             self.turn_id += 1
             self._cancelled_turn = None
+            self._last_transcript = final
             await self._send({"t": "transcript", "text": final, "final": True, "turnId": self.turn_id})
             self._turn_task = asyncio.create_task(self._run_turn(final, self.turn_id))
 
@@ -647,7 +662,11 @@ class VoiceSession:
                             seq = await self._say(event, turn_id, seq, metrics, said)
                         elif kind == "heard":
                             heard = str(event.get("text") or "")
-                            if heard:
+                            # Сайт присылает тот же транскрипт (иногда исправленный).
+                            # Одинаковый второй раз не отправляем — в чате была
+                            # двойная строка. Исправленный — заменяет первую.
+                            if heard and heard != self._last_transcript:
+                                self._last_transcript = heard
                                 await self._send({"t": "transcript", "text": heard, "final": True, "turnId": turn_id})
                         elif kind == "session":
                             self.exam_session = str(event.get("id") or "") or None
@@ -713,7 +732,7 @@ class VoiceSession:
         said.append(clean)
         if self._cancelled_turn == turn_id:
             return seq
-        result = await self.tts.synth(clean, self.persona.voice, self.persona.rate)
+        result = await self.tts.synth(clean, self.persona.voice, self.rate)
         if result is None:
             return seq
         metrics.mark("first_audio" if "first_audio" not in metrics.marks else f"audio_{seq}")
