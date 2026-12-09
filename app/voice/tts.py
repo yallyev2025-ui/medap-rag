@@ -182,6 +182,8 @@ class SileroTts:
         self._model = None
         self._torch = None
         self._load_failed = False
+        self._failed_at = 0.0
+        self._load_error = ""
         self._load_lock = threading.Lock()
         self._inflight = 0
         self.dropped = 0
@@ -191,8 +193,11 @@ class SileroTts:
         with self._load_lock:
             if self._model is not None:
                 return True
-            if self._load_failed:
+            # Провал загрузки не навсегда: временная сеть или ещё не прогретый
+            # диск не должны оставлять звонок без голоса до перезапуска.
+            if self._load_failed and time.monotonic() - self._failed_at < 60:
                 return False
+            last_error = ""
             try:
                 import torch
 
@@ -206,17 +211,24 @@ class SileroTts:
                         self.model_id = model_id
                         break
                     except Exception as exc:
+                        last_error = f"{model_id}: {exc}"
                         logger.warning("Silero %s не загрузилась: %s", model_id, exc)
                 if model is None:
                     self._load_failed = True
+                    self._failed_at = time.monotonic()
+                    self._load_error = last_error[:300]
                     return False
                 model.to(torch.device("cpu"))
                 self._model = model
                 self._torch = torch
+                self._load_failed = False
+                self._load_error = ""
                 logger.info("Silero TTS загружен: %s, %d потоков", self.model_id, self._threads)
                 return True
             except Exception as exc:
                 self._load_failed = True
+                self._failed_at = time.monotonic()
+                self._load_error = str(exc)[:300]
                 logger.warning("Silero TTS недоступен: %s", exc)
                 return False
 
@@ -263,7 +275,7 @@ class SileroTts:
         if cached is not None:
             return TtsResult(cached.audio, cached.fmt, cached.sample_rate, 0.0, cached.provider, cached=True)
 
-        if self.enabled and not self._load_failed:
+        if self.enabled:
             if not await asyncio.to_thread(self._load_sync):
                 return None
             # Ограничение очереди: лучше потерять фрагмент, чем копить память и задержку.
@@ -295,7 +307,7 @@ class SileroTts:
         return None
 
     def stats(self) -> dict[str, float | int | str]:
-        return {
+        result: dict[str, float | int | str] = {
             "provider": "silero" if self._model is not None else ("off" if not self.enabled else "not_loaded"),
             "model": self.model_id,
             "cache_hits": self.cache.hits,
@@ -304,6 +316,10 @@ class SileroTts:
             "queue": self._inflight,
             "dropped": self.dropped,
         }
+        if self._model is None and self._load_error:
+            # Причина видна в /ready без доступа к логам (без ключей и секретов).
+            result["error"] = self._load_error
+        return result
 
 
 _singleton: SileroTts | None = None

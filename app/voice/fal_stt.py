@@ -149,7 +149,9 @@ class FallbackStt:
 
     @property
     def name(self) -> str:
-        return "→".join(self.names) or "none"
+        # ASCII-разделитель: имя уходит в /ready и консоль, стрелка там
+        # превращалась в «в†’».
+        return ">".join(self.names) or "none"
 
     @property
     def enabled(self) -> bool:

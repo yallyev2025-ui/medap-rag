@@ -82,9 +82,9 @@ async def main() -> None:
             return SttResult("ответ", "groq", 1.0, 1.0, 0.0)
 
     chain = FallbackStt(Boom(), Good())
-    ok(chain.name == "boom→good" and chain.enabled, "цепочка провайдеров видна в статусе")
+    ok(chain.name == "boom>good" and chain.enabled, "цепочка провайдеров видна в статусе")
     ok((await chain.transcribe(pcm)).text == "ответ", "при сбое первого сработал второй")
-    ok(chain.status()["provider"] == "boom→good", "status для /ready")
+    ok(chain.status()["provider"] == "boom>good", "status для /ready")
 
     class Quiet:
         name = "quiet"
