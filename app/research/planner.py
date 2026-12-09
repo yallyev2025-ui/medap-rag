@@ -21,7 +21,7 @@ import re
 from dataclasses import dataclass
 
 from app.research.text import meaningful_words
-from app.workflows.expand import query_variants
+from app.workflows.expand import query_variants, topic_query
 
 # Виды задач. От вида зависит и формат ответа, и нужен ли многошаговый поиск.
 KIND_SIMPLE = "simple"      # короткий факт: «что такое ацидоз»
@@ -50,10 +50,41 @@ _SPLIT = re.compile(r"[,;:()\n]|\s[—–-]\s")
 _SPACES = re.compile(r"\s+")
 _TAIL = re.compile(r"[\s.!?…:;,-]+$")
 
+# Вопросы, которые звучат как одна тема, но на самом деле требуют полного
+# разбора: «топография сердца», «строение почки», «функции черепных нервов».
+# Это не шаблон болезни: слова лишь подсказывают, что одной фразой ответ не
+# собрать. Сам список пунктов всё равно строит модель под конкретный вопрос.
+_TOPIC_SHAPE = re.compile(
+    r"\b(топограф\w*|строени\w*|анатом\w*|иннервац\w*|кровоснабж\w*|"
+    r"функци\w*|ветв\w*|ядр\w*|проекци\w*|границ\w*|синтопи\w*|"
+    r"скелетотопи\w*|голотопи\w*|классификац\w*|вид\w*|тип\w*|форм\w*)\b",
+    re.IGNORECASE,
+)
+
+# Число в вопросе («12 черепных нервов», «три стадии») — почти всегда
+# перечисление, даже если нет слова «все». Ловим цифры и частые числительные.
+_NUMBER = re.compile(
+    r"\b(\d{1,2}|двенадцат\w*|одиннадцат\w*|десят\w*|девят\w*|восем\w*|"
+    r"сем\w*|шест\w*|пят\w*|четыр\w*|тр\w*|дв\w*)\b",
+    re.IGNORECASE,
+)
+
+# Совсем короткий вопрос-определение: планировщик ему не нужен, ответ ищется
+# одной фразой. Всё остальное — включая «12 черепных нервов» и «топографию
+# сердца» — идёт через план, иначе полноту нечем проверить.
+_SIMPLE_FACT = re.compile(
+    r"^\s*(что\s+такое|кто\s+такой|что\s+значит|дай\s+определение|определение)\b",
+    re.IGNORECASE,
+)
+
 # Порог «вопрос из нескольких частей»: три и больше смысловых слов в части и
 # хотя бы две части. Односложный вопрос («что такое ацидоз») сюда не попадает.
 _MIN_WORDS_IN_PART = 2
-_MAX_QUERIES = 6
+_MAX_QUERIES = 8
+# Обычный вопрос: модель не должна раздувать план. Перечисление — можно:
+# двенадцать нервов обязаны стать двенадцатью пунктами, а не «несколько».
+_MAX_ASPECTS = 8
+_MAX_ASPECTS_LIST = 16
 
 
 @dataclass(frozen=True)
@@ -114,6 +145,34 @@ def looks_complex(question: str) -> bool:
     return len(re.findall(r"[.?!]", question)) >= 2 and len(meaningful_words(question)) >= 8
 
 
+def needs_plan(question: str) -> bool:
+    """Нужен ли план ответа (и вызов дешёвого планировщика).
+
+    Раньше план включался только по словам «все», «перечисли», «механизм».
+    Из-за этого «12 черепных нервов» и «топография сердца» считались простыми:
+    один поиск одной фразой, без пунктов, без проверки полноты и без добора.
+    Студент видел неполный ответ или отказ, хотя материал в учебнике был.
+
+    Теперь план нужен всему, что не является коротким вопросом-определением:
+    число или «топография/строение/функции» в вопросе — уже достаточный
+    признак. Простой вопрос («что такое ацидоз») по-прежнему не платит за
+    планировщика.
+    """
+    text = " ".join((question or "").split())
+    if not text or len(text) < 8:
+        return False
+    if looks_complex(text):
+        return True
+    words = meaningful_words(text)
+    if _NUMBER.search(text) and len(words) >= 2:
+        return True
+    if _TOPIC_SHAPE.search(text) and len(words) >= 2:
+        return True
+    if _SIMPLE_FACT.match(text) and len(words) <= 5:
+        return False
+    return len(words) >= 2
+
+
 def guess_kind(question: str) -> str:
     """Вид задачи по формулировке — запасной вариант, когда модель недоступна."""
     q = (question or "").lower()
@@ -141,10 +200,17 @@ def fallback_plan(question: str) -> ResearchPlan:
     """
     kind = guess_kind(question)
     parts = [p for p in _parts(question) if len(meaningful_words(p)) >= _MIN_WORDS_IN_PART]
-    aspects = tuple(Aspect(title=p, weight=2 if i == 0 else 1, from_requirement=True) for i, p in enumerate(parts[:5]))
-    queries = tuple(query_variants(question)[:_MAX_QUERIES])
-    deep = looks_complex(question)
-    goal = question.strip()
+    aspects = tuple(Aspect(title=p, weight=2 if i == 0 else 1, from_requirement=True) for i, p in enumerate(parts[:_MAX_ASPECTS_LIST]))
+    clean_topic = topic_query(question)
+    queries = tuple(query_variants(clean_topic)[:_MAX_QUERIES])
+    deep = needs_plan(question)
+    # Планировщик недоступен, но вопрос явно перечислимый/темовой: даже с
+    # запасным планом нельзя возвращаться к десяти фрагментам. Ярлык list
+    # включает расширенную выдачу; пункты при этом могут быть неполными —
+    # это честный запасной путь, а не обещание полноты.
+    if deep and (_NUMBER.search(question) or _TOPIC_SHAPE.search(question)):
+        kind = KIND_LIST
+    goal = clean_topic or question.strip()
     return ResearchPlan(
         kind=kind,
         goal=goal,
@@ -165,16 +231,41 @@ PLAN_SYSTEM = """Ты — медицинский методист, которы�
 - План строится под ЭТОТ вопрос, а не по универсальному шаблону болезни. На
   вопрос про сравнение препаратов нужны критерии сравнения, а не «этиология».
 - Обязательные пункты — только те, без которых ответ на этот вопрос будет
-  неверным или явно неполным. Не раздувай список: 2–6 пунктов.
+  неверным или явно неполным.
+- Обычный вопрос: 2–6 пунктов. Перечисление (list) — по одному пункту на
+  каждый названный элемент, до 16 пунктов. Если студент назвал число
+  («12 черепных нервов»), пунктов должно быть столько же, по одному на
+  элемент, а не «несколько главных».
+- Полнота не означает «добавить всё о теме». Не добавляй пункты, которых
+  вопрос не требует: на «топографию сердца» не нужны этиология и лечение.
+  Но и не ограничивайся буквальными словами вопроса: если у темы есть
+  обязательные составляющие, перечисли их.
+  Примеры:
+  · «12 черепных нервов» → каждый нерв отдельным пунктом: номер, название,
+    функция/зона иннервации; если вопрос про анатомию — ядра, выход из
+    черепа, ветви; если про поражение — клинические признаки.
+  · «топография сердца» → скелетотопия, синтопия, голотопия, границы,
+    проекция на грудную стенку, отношение к соседним органам, проекция
+    клапанов/точки аускультации, кровоснабжение и иннервация — всё, что
+    входит в топографию, но не этиология/патогенез/лечение.
+  · «стаз: определение, этиология, патогенез» → ровно эти три пункта;
+    если студент не просил лечение, не добавляй его.
 - Формулируй пункты словами темы («классификация по функции», «пороги дозы»),
   а не общими («определение»).
 - Поисковые фразы — самостоятельные запросы, которые прозвучали бы в учебнике.
   Обязательно включи медицинские синонимы и латинские названия, если студент
-  написал по-русски. 3–6 фраз, без повторов.
+  написал по-русски. 3–8 фраз, без повторов. Для перечисления не обязательно
+  по фразе на каждый пункт: сгруппируй соседние элементы и добавь общий запрос
+  по теме, чтобы не делать двенадцать тяжёлых поисков.
+- Если просят форму, а не содержание («сделай мнемонику», «объясни историей»,
+  «нарисуй схему», «реши тест»), ищи по ТЕМЕ, а не по слову «мнемоника»,
+  «история» или «схема»: в учебнике этих слов нет. Тема — то, о чём просят
+  мнемонику или схему.
 - Ничего не придумывай о медицине: ты не отвечаешь, ты только планируешь поиск.
 
 Верни JSON: {"kind": "...", "goal": "...", "must": ["..."], "nice": ["..."], "queries": ["..."]}
-kind — одно из: simple, explain, conspect, compare, list, clinical, research."""
+kind — одно из: simple, explain, conspect, compare, list, clinical, research.
+goal — тема вопроса («ЭКГ», «12 черепных нервов»), а не просьба «сделай мнемонику»."""
 
 
 def _clean_strings(raw, limit: int) -> list[str]:
@@ -203,21 +294,28 @@ def parse_plan(data: dict, question: str) -> ResearchPlan | None:
     if kind not in KINDS:
         kind = guess_kind(question)
 
+    # Перечисление не помещается в восемь пунктов: двенадцать нервов должны
+    # остаться двенадцатью, иначе проверка полноты снова пропустит половину.
+    # Смотрим и на ярлык, и на фактическое число пунктов: модель иногда называет
+    # перечисление «explain», но обязательных пунктов всё равно двенадцать.
+    raw_must = data.get("must")
+    many_must = isinstance(raw_must, list) and len(raw_must) >= 8
+    limit = _MAX_ASPECTS_LIST if kind in (KIND_LIST, KIND_CONSPECT) or many_must else _MAX_ASPECTS
     aspects: list[Aspect] = []
     for weight, field_name in ((2, "must"), (1, "nice")):
-        for title in _clean_strings(data.get(field_name), 8):
+        for title in _clean_strings(data.get(field_name), limit):
             if any(a.title.lower() == title.lower() for a in aspects):
                 continue
             aspects.append(Aspect(title=title, weight=weight, from_requirement=False))
     if not aspects:
         # Модель дала только запросы — пунктами станут они, чтобы проверять было с чем.
-        aspects = [Aspect(title=q, weight=2 if i == 0 else 1) for i, q in enumerate(queries[:4])]
+        aspects = [Aspect(title=q, weight=2 if i == 0 else 1) for i, q in enumerate(queries[: min(limit, 8)])]
 
     goal = " ".join(str(data.get("goal") or "").split())[:300] or question.strip()
     return ResearchPlan(
         kind=kind,
         goal=goal,
-        aspects=tuple(aspects[:8]),
+        aspects=tuple(aspects[:limit]),
         queries=tuple(queries),
         deep=True,
         origin="model",
@@ -229,7 +327,7 @@ async def plan_research(question: str, turns: list[tuple[str, str]] | None = Non
 
     `turns` — прошлые обмены: «а добавь лечение» без истории не понять.
     """
-    if not looks_complex(question):
+    if not needs_plan(question):
         spoken = " ".join((question or "").split())
         return ResearchPlan(
             kind=guess_kind(question),
@@ -308,8 +406,8 @@ def plan_from_dict(data: dict) -> ResearchPlan | None:
     return ResearchPlan(
         kind=str(data.get("kind") or "simple"),
         goal=str(data.get("goal") or "").strip() or queries[0],
-        aspects=aspects[:8],
-        queries=queries[:8],
+        aspects=aspects[:_MAX_ASPECTS_LIST],
+        queries=queries[:_MAX_QUERIES],
         deep=bool(data.get("deep", True)),
         origin="cache",
     )

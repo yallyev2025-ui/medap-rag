@@ -23,7 +23,7 @@ from sqlalchemy.dialects.postgresql import insert as pg_insert
 
 from app.research.planner import (
     ResearchPlan,
-    looks_complex,
+    needs_plan,
     normalize_question,
     plan_from_dict,
     plan_research,
@@ -36,7 +36,7 @@ logger = logging.getLogger(__name__)
 
 # Версия политики плана: при правке PLAN_SYSTEM или правил разбора поднимается, старый кеш
 # перестаёт попадать (вопрос тот же — план другой).
-POLICY_VERSION = "mentor2-research-1"
+POLICY_VERSION = "mentor2-research-2"
 
 
 # Single-flight: одинаковые одновременные вопросы ждут один план, а не зовут модель дважды.
@@ -83,7 +83,7 @@ async def _write_plan(key: str, plan: ResearchPlan) -> None:
 
 async def plan_with_cache(question: str, turns: list[tuple[str, str]] | None = None) -> ResearchPlan:
     """План вопроса. Простой вопрос модель не зовёт; повторный — берёт из кеша."""
-    if turns or not looks_complex(question):
+    if turns or not needs_plan(question):
         return await plan_research(question, turns)
 
     key = normalize_question(question)

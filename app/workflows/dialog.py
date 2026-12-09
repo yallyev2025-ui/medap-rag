@@ -163,15 +163,41 @@ def strip_source_brackets(text: str) -> str:
 # Новые ответы его не содержат, но в кеше он остался — вычищаем при выдаче.
 _MISSING_TAIL = re.compile(r"(?:\n\s*)+В\s+материалах\s+не\s+нашлось\s*:.*$", re.IGNORECASE | re.DOTALL)
 
+# Служебная фраза старого промпта: модель обязана была помечать ею непокрытую
+# часть вопроса. Студент видел «Патогенез: это не указано…» посреди ответа.
+# Новый промпт её не просит, но в кеше и старых ответах она осталась — режем
+# целую строку, а не только фразу: пустой заголовок «Патогенез:» тоже не нужен.
+_PARTIAL_MARKER = re.compile(
+    r"это\s+не\s+указано\s+в\s+представленн\w*\s+"
+    r"(?:материалах(?:\s+medap)?|клинической\s+рекомендации)",
+    re.IGNORECASE,
+)
+
+
+def strip_partial_markers(text: str) -> str:
+    """Убрать строки со служебной фразой «это не указано в представленных материалах».
+
+    Если после удаления не остаётся содержания, возвращается пустая строка:
+    вызывающий код сам решает, что это отказ, а не пустой ответ.
+    """
+    out: list[str] = []
+    for line in text.splitlines():
+        if _PARTIAL_MARKER.search(line):
+            continue
+        out.append(line)
+    return re.sub(r"\n{3,}", "\n\n", "\n".join(out)).strip()
+
 
 def strip_missing_summary(text: str) -> str:
-    """Убрать старый хвост со списком ненайденных пунктов, если он есть."""
-    return _MISSING_TAIL.sub("", text).strip()
+    """Убрать старый хвост со списком ненайденных пунктов и служебные маркеры."""
+    without_tail = _MISSING_TAIL.sub("", text)
+    return strip_partial_markers(without_tail).strip()
 
 
 def finalize_dialog_answer(text: str, citations: list[dict], truncated: bool) -> str:
     """Хвост ответа в диалоге: текст → «📚 источники» → «➡️ вопрос-приглашение».
     Обрезанный по лимиту ответ получает «Продолжу с этого места» вместо видимого обрыва."""
+    text = strip_missing_summary(text)
     offer = _offer_line(text)
     body_lines = [line for line in text.splitlines() if line != offer]
     body = strip_source_brackets("\n".join(body_lines))

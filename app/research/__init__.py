@@ -10,7 +10,7 @@ research_material`. Так тесты чистой логики не тянут 
 """
 
 from app.research.coverage import Coverage, Gap, assess_coverage, confirm_gaps, gap_queries
-from app.research.planner import Aspect, ResearchPlan, fallback_plan, looks_complex, plan_research
+from app.research.planner import Aspect, ResearchPlan, fallback_plan, looks_complex, needs_plan, plan_research
 
 __all__ = [
     "Aspect",
@@ -22,5 +22,6 @@ __all__ = [
     "fallback_plan",
     "gap_queries",
     "looks_complex",
+    "needs_plan",
     "plan_research",
 ]

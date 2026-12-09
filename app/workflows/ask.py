@@ -23,11 +23,11 @@ from app.observability.context import current, current_request_id, set_workflow
 from app.llm.task_map import Task, tier_providers
 from app.observability.stages import StageLog
 from app.orchestration.router import RoutingDecision, Workflow, route
-from app.research.runner import aspect_titles, research_material
+from app.research.runner import covered_titles, research_material
 from app.research.store import RunRecord, log_research_run
 from app.verification.conflicts import detect_conflicts
 from app.workflows import answer_cache
-from app.workflows.expand import query_variants
+from app.workflows.expand import query_variants, topic_query
 from app.workflows.structure import is_wall, preserved
 from app.workflows.dialog import (
     AFFIRM,
@@ -37,10 +37,11 @@ from app.workflows.dialog import (
     finalize_dialog_answer,
     needs_rewrite,
     strip_missing_summary,
+    strip_partial_markers,
     strip_source_brackets,
 )
 from app.workflows.multi import answer_questions, split_questions
-from app.workflows.question_kind import is_open_exam_list
+from app.workflows.question_kind import is_open_exam_list, looks_like_test
 from app.workflows.plain_text import to_plain_text
 from app.workflows.scope import Scope, retrieve_documents
 from config import settings
@@ -105,11 +106,18 @@ def _derive_contract_fields(
     has_relevant: bool,
     verified: bool | None,
     conflicts: list[dict[str, Any]],
+    research: Any | None = None,
 ) -> tuple[str, str, list[str], list[str]]:
     """evidence_status, verification_status, unsupported_areas, clinical_warnings.
 
     evidenceStatus: SUFFICIENT/PARTIAL/INSUFFICIENT/CONFLICTING.
     verificationStatus: VERIFIED/PARTIALLY_VERIFIED/UNVERIFIED/ABSTAINED.
+
+    Неполнота определяется по ходу исследования (какие обязательные пункты
+    остались незакрытыми), а не по служебной фразе в тексте. Раньше промпт
+    требовал писать «Это не указано в представленных материалах» — студент
+    видел это посреди ответа. Теперь текст чистый, а статус живёт в полях
+    ответа: `evidenceStatus` и `unsupportedAreas`.
     """
     is_clinrek = source_type == SOURCE_CLINREK
     marker = CLINREK_PARTIAL_EVIDENCE_MARKER if is_clinrek else PARTIAL_EVIDENCE_MARKER
@@ -118,9 +126,13 @@ def _derive_contract_fields(
         verification_status = "ABSTAINED" if verified is False else "UNVERIFIED"
         return "INSUFFICIENT", verification_status, [], []
 
+    gaps = tuple(getattr(getattr(research, "coverage", None), "gaps", ()) or ())
     if conflicts:
         evidence_status = "CONFLICTING"
+    elif gaps:
+        evidence_status = "PARTIAL"
     elif marker in answer:
+        # Старый кеш/старый ответ: маркер ещё в тексте. Новые ответы его не содержат.
         evidence_status = "PARTIAL"
     else:
         evidence_status = "SUFFICIENT"
@@ -132,7 +144,12 @@ def _derive_contract_fields(
     else:
         verification_status = "UNVERIFIED"
 
-    unsupported_areas = _lines_containing(answer, lambda line: marker in line) if evidence_status == "PARTIAL" else []
+    if gaps:
+        unsupported_areas = [g.aspect.title for g in gaps]
+    elif evidence_status == "PARTIAL":
+        unsupported_areas = _lines_containing(answer, lambda line: marker in line)
+    else:
+        unsupported_areas = []
     clinical_warnings = (
         _lines_containing(answer, lambda line: any(k in line.lower() for k in _CLINICAL_WARNING_KEYWORDS))
         if is_clinrek
@@ -233,14 +250,21 @@ async def _log_and_return(result: AskResult, question: str) -> AskResult:
 
 # Подсказка повторной генерации: по теме материал нашёлся, полный отказ допустим, только если во фрагментах нет ничего
 _RETRY_HINT = (
-    "(Во фрагментах есть материал по теме вопроса. Ответь на всё, что в них подтверждено, а непокрытую часть "
-    "закончи фразой частичного покрытия. Полностью отказывай, только если во фрагментах нет ничего по теме.)"
+    "(Во фрагментах есть материал по теме вопроса. Ответь на всё, что в них подтверждено; непокрытую часть "
+    "не раскрывай и не пиши, что её нет в материалах. Полностью отказывай, только если во фрагментах нет ничего по теме.)"
 )
 
 
 def _is_refusal(text: str) -> bool:
-    """Ответ — «этой информации нет в материалах» (модель отказалась сама)."""
-    return text.strip().startswith(NO_CONTEXT_ANSWER.splitlines()[0].strip())
+    """Ответ — «этой информации нет в материалах» (модель отказалась сама).
+
+    После удаления служебных маркеров пустой ответ — тоже отказ: иначе студент
+    увидел бы пузырь с одной строкой «Патогенез:» без содержания.
+    """
+    stripped = strip_partial_markers(text)
+    if not stripped:
+        return True
+    return stripped.startswith(NO_CONTEXT_ANSWER.splitlines()[0].strip())
 
 
 async def _expanded_retrieval(
@@ -249,7 +273,10 @@ async def _expanded_retrieval(
     """Второй заход поиска перед отказом: тема и каждая часть составного вопроса отдельными запросами,
     общий пул кандидатов и один реранк (см. app/workflows/expand.py). Простой вопрос без частей —
     пусто: повторять нечего."""
-    variants = query_variants(search_query)
+    topic = topic_query(search_query)
+    variants = query_variants(topic)
+    if len(variants) < 2:
+        variants = query_variants(search_query)
     if len(variants) < 2:
         return []
 
@@ -428,6 +455,11 @@ async def _ask(
     docs_only = doc_scope and scope.mode == SCOPE_DOCUMENTS
     effective_scope = scope if scope is not None else Scope(source_type=source_type, subject=subject)
     gen_task = decision.task
+    # Текстовый тест (не фото) должен идти тем же промптом, что vision:
+    # сначала правильный вариант, потом разбор. Иначе обычный ответ мог
+    # спрятать ответ в общем пересказе.
+    if source_type == SOURCE_TEXTBOOK and looks_like_test(gen_question):
+        gen_task = Task.TEST_SOLVE_TEXT
 
     # Несколько вопросов в одном сообщении: порциями, одна генерация на порцию.
     # Только в диалоговых каналах (Telegram/админка): сайт (/v1) по-прежнему получает один полный ответ.
@@ -541,14 +573,55 @@ async def _ask(
                 relevant = relevant_chunks(chunks)
                 all_chunks = chunks
             # Составной вопрос мог не набрать порога одной длинной фразой — пробуем по частям, прежде чем отказывать.
-            # Только диалоговые каналы (Telegram): сайт (/v1) отвечает как раньше, без повторного захода
-            if dialog and not relevant and source_type == SOURCE_TEXTBOOK and continuation_search is None:
+            # Раньше это было только в Telegram; сайт (/v1) сразу отказывал, хотя материал мог найтись.
+            if not relevant and source_type == SOURCE_TEXTBOOK and continuation_search is None:
                 more = await _expanded_retrieval(search_query, source_type=source_type, subject=subject)
                 details["expanded"] = len(more)
                 more_relevant = relevant_chunks(more)
                 if more_relevant:
                     chunks, relevant, all_chunks = more, more_relevant, more
                     expanded = True
+
+            # Вопрос задан в разделе одного предмета, а материал лежит в другом
+            # (частый случай: анатомия черепных нервов при вопросе из другого
+            # раздела). Один раз ищем по всем учебникам — только если в текущем
+            # предмете не нашлось ничего. Это не отменяет фильтр по предмету
+            # для обычного поиска: он остаётся первым и главным.
+            if (
+                not relevant
+                and source_type == SOURCE_TEXTBOOK
+                and subject is not None
+                and continuation_search is None
+            ):
+                if settings.RESEARCH_ENABLED and not reasoning:
+                    cross_chunks, cross_relevant, cross_research = await research_material(
+                        search_query,
+                        source_type=source_type,
+                        subject=None,
+                        top_k=top_k or settings.MENTOR_CHAT_TOP_K,
+                        turns=turns,
+                        candidates=settings.MENTOR_CHAT_CANDIDATES,
+                    )
+                    if cross_relevant:
+                        chunks, relevant, all_chunks = cross_chunks, cross_relevant, cross_chunks
+                        research = cross_research
+                        details["research"] = cross_research.as_dict()
+                        details["cross_subject"] = len(cross_relevant)
+                else:
+                    variants = query_variants(search_query)
+                    if len(variants) > 1:
+                        cross_chunks = await retrieve_multi(
+                            search_query,
+                            variants,
+                            source_type=source_type,
+                            subject=None,
+                            top_k=top_k or settings.MENTOR_CHAT_TOP_K,
+                            candidates=settings.MENTOR_CHAT_CANDIDATES,
+                        )
+                        cross_relevant = relevant_chunks(cross_chunks)
+                        if cross_relevant:
+                            chunks, relevant, all_chunks = cross_chunks, cross_relevant, cross_chunks
+                            details["cross_subject"] = len(cross_relevant)
             # Mentor 2.0, этап 3: к загруженным КР добавляем разобранную страницу
             # clinreky.ru (разделы и оригинальные рекомендации). Это не замена
             # поиска, а его дополнение: без сети/кеша ответ идёт прежним путём.
@@ -660,9 +733,9 @@ async def _ask(
             generated = await generate_multi(gen_question, chunks, source_type, history)
         else:
             generated = await generate_answer(
-                gen_question, chunks, source_type, history, task=decision.task, dialog=dialog,
+                gen_question, chunks, source_type, history, task=gen_task, dialog=dialog,
                 output_format=fmt,
-                checklist=aspect_titles(research) if research is not None and relevant else None,
+                checklist=covered_titles(research) if research is not None and relevant else None,
             )
         details["chars"] = len(generated.text if generated else "")
         details["verified"] = generated.verified if generated else None
@@ -710,7 +783,7 @@ async def _ask(
                     more,
                     source_type,
                     history,
-                    task=decision.task,
+                    task=gen_task,
                     dialog=dialog,
                     output_format=fmt,
                 )
@@ -765,8 +838,9 @@ async def _ask(
         has_relevant=True,
         verified=generated.verified,
         conflicts=conflicts,
+        research=research,
     )
-    final_text = generated.text
+    final_text = strip_missing_summary(generated.text)
     if dialog and generated.verified is not False and final_text != NO_CONTEXT_ANSWER:
         final_text = finalize_dialog_answer(final_text, citations, generated.truncated)
     elif generated.verified is not False and final_text != NO_CONTEXT_ANSWER:

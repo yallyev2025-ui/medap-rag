@@ -15,7 +15,7 @@ from dataclasses import dataclass
 
 from app.research.coverage import Coverage, assess_coverage, confirm_gaps, gap_queries, rounded
 from app.research.store import plan_with_cache
-from app.research.planner import ResearchPlan
+from app.research.planner import KIND_CONSPECT, KIND_LIST, ResearchPlan
 from config import settings
 from rag.generator import relevant_chunks
 from rag.retriever import ChunkResult, retrieve, retrieve_multi
@@ -65,6 +65,23 @@ def _sources(chunks: list[ChunkResult]) -> int:
     return len({chunk.book_id for chunk in chunks})
 
 
+def _is_list(plan: ResearchPlan) -> bool:
+    # Не только по ярлыку: если модель собрала 8+ пунктов, это уже перечисление,
+    # и 10 фрагментов на него не хватит. Ярлык может ошибиться, число пунктов — нет.
+    return plan.kind in (KIND_LIST, KIND_CONSPECT) or len(plan.aspects) >= 8
+
+
+def _effective_top_k(plan: ResearchPlan, top_k: int) -> int:
+    """Перечислению нужен кусок на каждый элемент, обычному вопросу — нет."""
+    return max(top_k, settings.MENTOR_LIST_TOP_K) if _is_list(plan) else top_k
+
+
+def _effective_candidates(plan: ResearchPlan, candidates: int | None) -> int | None:
+    if not _is_list(plan):
+        return candidates
+    return max(candidates or 0, settings.MENTOR_LIST_CANDIDATES)
+
+
 async def research_material(
     question: str,
     *,
@@ -92,14 +109,19 @@ async def research_material(
         steps.append("Вопрос простой — ищу напрямую")
 
     queries = list(plan.queries) or [question]
-    extra_args = {"candidates": candidates} if candidates else {}
+    # Перечисление («12 черепных нервов») получает больше фрагментов и
+    # кандидатов: иначе 12 пунктов не помещаются в 10 кусков, и проверка
+    # полноты честно показывает пробелы там, где материал есть.
+    effective_top_k = _effective_top_k(plan, top_k)
+    effective_candidates = _effective_candidates(plan, candidates)
+    extra_args = {"candidates": effective_candidates} if effective_candidates else {}
     if len(queries) > 1:
         chunks = await retrieve_multi(
             question,
             queries,
             source_type=source_type,
             subject=subject,
-            top_k=top_k,
+            top_k=effective_top_k,
             **extra_args,
         )
         steps.append(f"Искал по {len(queries)} формулировкам")
@@ -108,7 +130,7 @@ async def research_material(
             question,
             source_type=source_type,
             subject=subject,
-            top_k=top_k,
+            top_k=effective_top_k,
             spread=False,
             **extra_args,
         )
@@ -125,14 +147,19 @@ async def research_material(
             steps.append(f"Проверил полноту: покрыто {len(coverage.covered)} из {len(plan.aspects)}")
             coverage = await confirm_gaps(plan, coverage, relevant)
         open_must = [g for g in coverage.gaps if g.aspect.weight >= 2]
-        extra_queries = gap_queries(plan, coverage, limit=max(0, settings.RESEARCH_EXTRA_QUERIES))
+        extra_limit = (
+            settings.RESEARCH_EXTRA_QUERIES_LIST
+            if _is_list(plan)
+            else settings.RESEARCH_EXTRA_QUERIES
+        )
+        extra_queries = gap_queries(plan, coverage, limit=max(0, extra_limit))
         if extra_queries and (open_must or not plan.aspects):
             more = await retrieve_multi(
                 question,
                 extra_queries,
                 source_type=source_type,
                 subject=subject,
-                top_k=top_k,
+                top_k=effective_top_k,
                 **extra_args,
             )
             before = {c.id for c in relevant}
@@ -160,6 +187,12 @@ async def research_material(
     return chunks, relevant, outcome
 
 
-def aspect_titles(outcome: ResearchOutcome) -> tuple[str, ...]:
-    """Обязательные пункты — их передаём в генерацию как чек-лист."""
-    return tuple(a.title for a in outcome.plan.aspects)
+def covered_titles(outcome: ResearchOutcome) -> tuple[str, ...]:
+    """Только покрытые пункты — их передаём в генерацию как чек-лист.
+
+    Раньше сюда попадали все пункты плана, включая пробелы. Модель видела
+    «патогенез» в чек-листе, не находила его в контексте и писала
+    «Патогенез: это не указано в материалах». Теперь непокрытый пункт в
+    чек-лист не попадает: ответ просто не содержит пустого раздела.
+    """
+    return tuple(outcome.coverage.covered)

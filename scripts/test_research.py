@@ -26,12 +26,15 @@ from app.research.planner import (
     fallback_plan,
     guess_kind,
     looks_complex,
+    needs_plan,
     normalize_question,
     parse_plan,
     plan_from_dict,
     plan_to_dict,
 )
 from app.research.text import has_partial_match, stems
+from app.workflows.expand import topic_query
+from app.workflows.question_kind import looks_like_test
 
 
 class Chunk:
@@ -81,6 +84,31 @@ def test_enumeration_markers_make_question_complex() -> None:
 
 def test_multi_part_question_is_complex_even_without_markers() -> None:
     assert looks_complex("Таламус: группы ядер, связи с корой")
+
+
+def test_topic_questions_need_plan_even_without_markers() -> None:
+    # Именно эти два вопроса раньше считались простыми и шли одним поиском
+    # без проверки полноты: 12 нервов терялись, топография обрывалась.
+    assert needs_plan("12 черепных нервов")
+    assert needs_plan("анатомия 12 черепных нервов")
+    assert needs_plan("топография сердца")
+    assert not needs_plan("что такое ацидоз")
+
+
+def test_topic_query_strips_form_request() -> None:
+    # «Мнемоника на тему ЭКГ» искала слово «мнемоника», которого в учебнике
+    # нет. В поиск должна уходить тема.
+    assert topic_query("сделай мнемонику на тему ЭКГ") == "ЭКГ"
+    assert topic_query("объясни как фильм про инфаркт") == "инфаркт"
+    assert topic_query("12 черепных нервов") == "12 черепных нервов"
+
+
+def test_text_test_is_recognized() -> None:
+    # Текстовый тест должен идти промптом TEST_SOLVE_TEXT, а не обычным
+    # ответом: иначе правильный вариант теряется в пересказе.
+    assert looks_like_test("Что вызывает отёк лёгких?\nа) левожелудочковая недостаточность\nб) пневмоторакс")
+    assert looks_like_test("Реши тест: какой препарат снижает ЧСС?")
+    assert not looks_like_test("Объясни механизм отёка лёгких")
 
 
 def test_kind_by_formulation() -> None:
@@ -137,6 +165,23 @@ def test_parse_plan_rejects_empty_or_broken_answer() -> None:
 def test_parse_plan_unknown_kind_falls_back_to_guess() -> None:
     plan = parse_plan({"kind": "невидано", "queries": ["классификация ХОБЛ"]}, "Классификация ХОБЛ")
     assert plan is not None and plan.kind == KIND_LIST
+
+
+def test_parse_plan_keeps_all_twelve_nerves() -> None:
+    # Раньше план обрезался до восьми пунктов: четыре нерва просто исчезали
+    # из проверки полноты, и ответ выглядел неполным без причины.
+    must = [f"{i} пара черепных нервов" for i in range(1, 13)]
+    plan = parse_plan(
+        {
+            "kind": KIND_LIST,
+            "goal": "Все 12 черепных нервов",
+            "must": must,
+            "queries": ["черепные нервы таблица", "12 пар черепных нервов функции"],
+        },
+        "12 черепных нервов",
+    )
+    assert plan is not None
+    assert len(plan.aspects) == 12, len(plan.aspects)
 
 
 # --- Покрытие ------------------------------------------------------------------
@@ -236,6 +281,21 @@ def test_old_missing_tail_is_removed() -> None:
 def test_answer_without_tail_is_untouched() -> None:
     text = "Ответ по теме.\n\nВторой абзац с нормальным текстом."
     assert strip_missing_summary(text) == text
+
+
+def test_partial_marker_line_is_removed_from_middle_of_answer() -> None:
+    # Именно это видел студент: «Патогенез: это не указано в представленных
+    # материалах MedAP» посреди ответа. Строка должна исчезнуть целиком.
+    text = (
+        "**Определение.** Стаз — замедление тока крови.\n"
+        "**Этиология.** Причины перечислены в учебнике.\n"
+        "**Патогенез:** Это не указано в представленных материалах MedAP.\n"
+        "**Проявления.** Отёк, гипоксия."
+    )
+    cleaned = strip_missing_summary(text)
+    assert "не указано" not in cleaned.lower()
+    assert "Патогенез" not in cleaned
+    assert "Проявления" in cleaned
 
 
 if __name__ == "__main__":

@@ -25,6 +25,29 @@ def has_options(item: str) -> bool:
     return len(_OPTION.findall(item)) >= 2
 
 
+def looks_like_test(question: str) -> bool:
+    """Похоже на тестовый вопрос: есть варианты ответа или явная просьба «реши тест».
+
+    Нужен, чтобы текстовый тест (не только фото) шёл тем же промптом, что
+    vision: сначала «Правильный ответ: X», потом разбор. Раньше это работало
+    лишь по общей инструкции в системном промпте; для сайта и Telegram
+    надёжнее включить задачу `TEST_SOLVE_TEXT` явно.
+    """
+    text = (question or "").strip()
+    if not text:
+        return False
+    if has_options(text):
+        return True
+    return bool(
+        re.search(
+            r"\b(тест\w*|вариант\w*\s+ответ\w*|выбер\w*\s+(?:правильн\w*|верн\w*)|"
+            r"какой\s+ответ\s+правильн\w*)\b",
+            text,
+            re.IGNORECASE,
+        )
+    )
+
+
 def is_open_exam_list(items: list[str]) -> bool:
     """Список вопросов без вариантов ответа: каждый требует развёрнутого ответа."""
     return 2 <= len(items) <= MAX_OPEN_QUESTIONS and not any(has_options(i) for i in items)
