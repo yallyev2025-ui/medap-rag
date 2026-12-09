@@ -23,7 +23,7 @@ from app.observability.context import current, current_request_id, set_workflow
 from app.llm.task_map import Task, tier_providers
 from app.observability.stages import StageLog
 from app.orchestration.router import RoutingDecision, Workflow, route
-from app.research.runner import covered_titles, research_material
+from app.research.runner import plan_titles, research_material
 from app.research.store import RunRecord, log_research_run
 from app.verification.conflicts import detect_conflicts
 from app.workflows import answer_cache
@@ -737,7 +737,7 @@ async def _ask(
             generated = await generate_answer(
                 gen_question, chunks, source_type, history, task=gen_task, dialog=dialog,
                 output_format=fmt,
-                checklist=covered_titles(research) if research is not None and relevant else None,
+                checklist=plan_titles(research) if research is not None and relevant else None,
                 student_brief=student_brief,
             )
         details["chars"] = len(generated.text if generated else "")
