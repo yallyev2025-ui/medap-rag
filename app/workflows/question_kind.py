@@ -25,6 +25,11 @@ def has_options(item: str) -> bool:
     return len(_OPTION.findall(item)) >= 2
 
 
+# Вариант ответа отдельной строкой: «а) …», «б. …», «1) …». Именно строка,
+# а не любой перенос: многострочный вопрос — ещё не тест.
+_OPTION_LINE = re.compile(r"(?m)^\s*(?:[а-дa-eА-ДA-E]|\d{1,2})\s*[).]\s+\S")
+
+
 def looks_like_test(question: str) -> bool:
     """Похоже на тестовый вопрос: есть варианты ответа или явная просьба «реши тест».
 
@@ -32,11 +37,15 @@ def looks_like_test(question: str) -> bool:
     vision: сначала «Правильный ответ: X», потом разбор. Раньше это работало
     лишь по общей инструкции в системном промпте; для сайта и Telegram
     надёжнее включить задачу `TEST_SOLVE_TEXT` явно.
+
+    Проверяем именно строки вариантов, а не `has_options`: та функция
+    считает тестом любой многострочный текст, а многострочный вопрос —
+    обычное дело.
     """
     text = (question or "").strip()
     if not text:
         return False
-    if has_options(text):
+    if len(_OPTION_LINE.findall(text)) >= 2:
         return True
     return bool(
         re.search(
