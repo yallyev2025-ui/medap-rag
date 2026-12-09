@@ -1,7 +1,8 @@
-"""Fal Whisper и откат на Groq без сети: python -m scripts.test_fal_stt.
+"""Fal Whisper без сети: python -m scripts.test_fal_stt.
 
-Проверяем то, что ломалось в живом звонке: запрос с data-URL, запасной путь
-через загрузку файла, откат на второго провайдера и честный статус в /ready.
+Проверяем то, что ломалось в живом звонке: Fal получает файл, а не data-URL;
+пустой ответ не принимается с первого раза; ключ не принят — понятная ошибка.
+Groq в распознавании больше нет (решение владельца 09.12.2026).
 """
 
 from __future__ import annotations
@@ -27,88 +28,74 @@ def ok(cond: bool, what: str) -> None:
 
 
 class FakeFal(FalStt):
-    def __init__(self, text: str = "  Какие стадии воспаления?  ", fail_data: bool = False) -> None:
+    def __init__(self, answers: list[str] | None = None, upload_error: Exception | None = None) -> None:
         super().__init__("test-key")
-        self.text = text
-        self.fail_data = fail_data
+        self.answers = answers if answers is not None else ["  Какие стадии воспаления?  "]
+        self.upload_error = upload_error
         self.payloads: list[dict] = []
         self.uploaded = b""
-
-    async def _request(self, payload: dict) -> str:
-        self.payloads.append(payload)
-        if self.fail_data and str(payload.get("audio_url", "")).startswith("data:"):
-            raise SttError("Fal 422: не принимает data-URL")
-        return self.text
+        self.uploads = 0
 
     async def _upload(self, wav: bytes) -> str:
+        self.uploads += 1
+        if self.upload_error is not None:
+            raise self.upload_error
         self.uploaded = wav
         return "https://cdn.fal.test/call.wav"
 
+    async def _request(self, payload: dict) -> str:
+        self.payloads.append(payload)
+        return self.answers[min(len(self.payloads) - 1, len(self.answers) - 1)]
+
 
 async def main() -> None:
-    pcm = b"\x00\x00" * 16000  # 1 секунда PCM16 16 кГц
+    pcm = b"\x00\x10" * 16000  # 1 секунда PCM16 16 кГц с сигналом
 
     stt = FakeFal()
     result = await stt.transcribe(pcm, 16000, hint="медицинские термины")
     ok(result.text == "Какие стадии воспаления?", "текст очищен от пробелов")
     ok(result.provider == "fal", "провайдер fal")
+    ok(stt.uploads == 1 and len(stt.uploaded) > 44, "WAV загружен файлом, а не data-URL")
     first = stt.payloads[0]
+    ok(str(first["audio_url"]) == "https://cdn.fal.test/call.wav", "в запрос ушла ссылка на файл")
     ok(first["task"] == "transcribe" and first["language"] == "ru", "задача и язык")
-    audio = str(first["audio_url"])
-    ok(audio.startswith("data:audio/wav;base64,"), "WAV уходит data-URL")
-    ok(len(base64.b64decode(audio.split(",", 1)[1])) > 44, "в data-URL настоящий WAV")
+    ok(first["chunk_level"] == "none", "первый набор — без тайм-кодов")
     ok(first["prompt"] == "медицинские термины", "подсказка терминов передана")
-    ok(first["chunk_level"] == "none", "один кусок без тайм-кодов — точнее текст")
 
-    # Самый вероятный сбой живого Fal: data-URL не принят. Должен сработать файл.
-    fallback = FakeFal(fail_data=True)
+    # Пустой ответ первого набора — пробуем второй, а не отдаём пусто.
+    retry = FakeFal(["", "  Воспаление  "])
+    got = await retry.transcribe(pcm, 16000)
+    ok(got.text == "Воспаление", "пустой ответ не принят: повтор с другими параметрами")
+    ok(retry.payloads[-1]["chunk_level"] == "segment", "второй набор — segment")
+    ok("prompt" not in retry.payloads[-1], "во второй попытке подсказка не мешает")
+
+    # Загрузка файла не удалась — остаётся data-URL.
+    fallback = FakeFal(upload_error=SttError("storage недоступен"))
     got = await fallback.transcribe(pcm, 16000)
-    ok(got.text == "Какие стадии воспаления?", "после отказа data-URL распознано файлом")
-    ok(len(fallback.uploaded) > 44, "файл действительно загружен")
-    ok(str(fallback.payloads[-1]["audio_url"]) == "https://cdn.fal.test/call.wav", "в запрос ушла ссылка")
+    ok(got.text == "Какие стадии воспаления?", "после сбоя загрузки распознано через data-URL")
+    audio = str(fallback.payloads[-1]["audio_url"])
+    ok(audio.startswith("data:audio/wav;base64,"), "data-URL действительно отправлен")
+    ok(len(base64.b64decode(audio.split(",", 1)[1])) > 44, "в data-URL настоящий WAV")
 
-    class Boom:
-        name = "boom"
-        enabled = True
-        calls = 0
+    # Все попытки пусты — возвращаем пусто (это уже настоящая тишина).
+    empty = FakeFal(["", ""])
+    ok((await empty.transcribe(pcm, 16000)).text == "", "пусто только после всех попыток")
 
-        async def transcribe(self, *args, **kwargs):
-            Boom.calls += 1
-            raise SttError("нет связи")
+    class Denied(FakeFal):
+        async def _request(self, payload: dict) -> str:
+            raise FalAccessError("Fal 401: ключ не принят")
 
-    class Good:
-        name = "good"
-        enabled = True
+    try:
+        await Denied().transcribe(pcm, 16000)
+    except FalAccessError:
+        ok(True, "отказ ключа не маскируется пустым ответом")
+    else:
+        ok(False, "401 должен быть ошибкой доступа")
 
-        async def transcribe(self, *args, **kwargs):
-            return SttResult("ответ", "groq", 1.0, 1.0, 0.0)
-
-    chain = FallbackStt(Boom(), Good())
-    ok(chain.name == "boom>good" and chain.enabled, "цепочка провайдеров видна в статусе")
-    ok((await chain.transcribe(pcm)).text == "ответ", "при сбое первого сработал второй")
-    ok(chain.status()["provider"] == "boom>good", "status для /ready")
-    ok("boom" in (chain.status()["down"] or []), "упавший провайдер помечен как отдыхающий")
-    ok((await chain.transcribe(pcm)).text == "ответ" and Boom.calls == 1, "следующая реплика не ждёт сломанный сервис снова")
-
-    class Quiet:
-        name = "quiet"
-        enabled = True
-
-        async def transcribe(self, *args, **kwargs):
-            return SttResult("", "fal", 0.5, 0.5, 0.0)
-
-    class Never:
-        name = "never"
-        enabled = True
-
-        async def transcribe(self, *args, **kwargs):
-            raise AssertionError("второй провайдер не должен вызываться на пустом тексте")
-
-    quiet = FallbackStt(Quiet(), Never())
-    ok((await quiet.transcribe(pcm)).text == "", "пустой текст — не сбой, второго не зовём")
-
-    empty = FallbackStt()
-    ok(not empty.enabled and empty.name == "none", "без ключей распознавание выключено")
+    wrapper = FallbackStt(FalStt("test-key"))
+    ok(wrapper.name == "fal" and wrapper.enabled, "цепочка из одного Fal")
+    ok(wrapper.status()["chain"] == ["fal"], "status для /ready")
+    ok(not FallbackStt(FalStt("")).enabled, "без ключа распознавание выключено")
 
     try:
         await FalStt("").transcribe(pcm)
@@ -117,7 +104,6 @@ async def main() -> None:
     else:
         ok(False, "без ключа должна быть ошибка")
 
-    ok(FalAccessError("401") is not None, "отказ ключа — отдельный класс ошибки")
     ok(vc.greeting_for("talk").startswith("Привет! Я Импульс"), "приветствие называет ассистента")
     ok("экзамен" in vc.greeting_for("exam"), "в экзамене своя фраза")
     ok(vc.greeting_for("неизвестный").startswith("Привет!"), "неизвестный режим — обычное приветствие")

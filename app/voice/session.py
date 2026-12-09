@@ -74,7 +74,7 @@ class VoiceSession:
         persona: str = "mentor",
         sample_rate: int = 16000,
         site_url: str,
-        stt: stt_mod.GroqStt,
+        stt: Any,
         tts: Any,
         llm: Any = None,
         glossary: str = "",
@@ -711,7 +711,7 @@ class VoiceSession:
 
 
 def make_stt():
-    """Распознавание: Fal на уже подключённом ключе картинок, иначе Groq."""
-    from app.voice.fal_stt import make_fal_or_groq
+    """Распознавание: Fal на уже подключённом ключе картинок (Groq убран)."""
+    from app.voice.fal_stt import make_stt as build_stt
 
-    return make_fal_or_groq()
+    return build_stt()

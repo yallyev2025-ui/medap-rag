@@ -1,22 +1,17 @@
-"""Распознавание речи для голосового режима v2 (этап 1).
+"""Общие части распознавания речи для голосового режима v2.
 
-Groq `whisper-large-v3-turbo`: дешевле OpenAI в 9 раз ($0,04/час против $0,006/мин),
-но минимальная тарифицируемая длина — 10 секунд на запрос. Поэтому речь режется на
-окна ровно по 10 секунд с перекрытием 0,4 с, хвост отправляется сразу после конца
-реплики, а стыки склеиваются по словам (LCS), без дублей.
+Провайдер один — Fal Whisper (`fal_stt.py`), решение владельца 09.12.2026.
+Здесь остаются чистые функции, которые не зависят от провайдера: склейка окон
+по перекрытию, дедупликация, нарезка речи на окна, WAV в памяти и порог
+«это тишина». Они проверяются без сети.
 
-Если ключа Groq нет или сервис ответил 429/5xx после повторов — просим повторить.
-Платного OpenAI-отката больше нет (решение владельца 07.12.2026): лучше честная
-просьба, чем незаметный расход.
-
-Чистые функции (склейка, дедупликация, нарезка окон) проверяются без сети.
+OpenAI и Groq в голосе не используются: при сбое распознавания человек
+получает честное сообщение, а не незаметный платный вызов.
 """
 
 from __future__ import annotations
 
-import asyncio
 import io
-import logging
 import math
 import re
 import wave
@@ -24,8 +19,6 @@ from array import array
 from dataclasses import dataclass
 
 from app.voice import config as vc
-
-logger = logging.getLogger(__name__)
 
 # Слова-галлюцинации Whisper: появляются на тишине и шуме, в ответ студента не годятся.
 HALLUCINATIONS = (
@@ -171,70 +164,6 @@ def hint_prompt(glossary: str = "", tail: str = "") -> str:
 def billable_seconds(seconds: float) -> float:
     """Groq тарифицирует минимум 10 секунд за запрос."""
     return max(10.0, math.ceil(seconds))
-
-
-class GroqStt:
-    """Клиент Groq STT. Ключ только на сервере; без ключа `enabled` = False."""
-
-    name = "groq"
-
-    def __init__(self, api_key: str, base_url: str = vc.STT_BASE_URL, model: str = vc.STT_MODEL, timeout: float = vc.STT_TIMEOUT, tail_timeout: float = vc.STT_TIMEOUT_TAIL) -> None:
-        self.api_key = api_key
-        self.base_url = base_url.rstrip("/")
-        self.model = model
-        self.timeout = timeout
-        self.tail_timeout = tail_timeout
-
-    @property
-    def enabled(self) -> bool:
-        return bool(self.api_key)
-
-    async def transcribe(self, pcm: bytes, sample_rate: int = 16000, hint: str = "", *, tail: bool = False, language: str = "ru") -> SttResult:
-        if not self.enabled:
-            raise SttError("GROQ_API_KEY не задан")
-        seconds = pcm_duration(pcm, sample_rate)
-        if seconds <= 0:
-            return SttResult("", "groq", 0.0, 0.0, 0.0)
-        payload = wav_bytes(pcm, sample_rate)
-        last: Exception | None = None
-        for delay in (0.2, 0.6, 1.5):
-            try:
-                text = await self._post(payload, hint, language, self.tail_timeout if tail else self.timeout)
-                billable = billable_seconds(seconds)
-                # $0,04 за час аудио — цена Groq на момент внедрения.
-                return SttResult(clean_text(text), "groq", seconds, billable, billable / 3600 * 0.04)
-            except Exception as exc:  # 429, 5xx, таймаут, сеть
-                last = exc
-                logger.warning("Groq STT: попытка не удалась (%s), повтор через %.1f с", exc, delay)
-                await asyncio.sleep(delay)
-        raise SttError(str(last or "Groq STT недоступен"))
-
-    async def _post(self, wav: bytes, hint: str, language: str, timeout: float) -> str:
-        import httpx
-
-        files = {"file": ("call.wav", wav, "audio/wav")}
-        data = {
-            "model": self.model,
-            "language": language,
-            "temperature": "0",
-            "response_format": "verbose_json",
-        }
-        if hint:
-            data["prompt"] = hint
-        headers = {"Authorization": f"Bearer {self.api_key}"}
-        async with httpx.AsyncClient(timeout=timeout) as client:
-            response = await client.post(f"{self.base_url}/audio/transcriptions", headers=headers, data=data, files=files)
-        if response.status_code >= 400:
-            raise SttError(f"Groq {response.status_code}: {response.text[:200]}")
-        body = response.json()
-        return str(body.get("text") or "")
-
-
-async def transcribe_groq_only(groq: GroqStt, pcm: bytes, sample_rate: int, hint: str, *, tail: bool = False) -> SttResult:
-    """Только Groq: платного OpenAI-отката больше нет (решение владельца 07.12.2026)."""
-    if not groq.enabled:
-        raise SttError("Распознавание недоступно: GROQ_API_KEY не задан")
-    return await groq.transcribe(pcm, sample_rate, hint, tail=tail)
 
 
 def silence(pcm: bytes, threshold: float | None = None) -> bool:

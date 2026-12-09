@@ -57,9 +57,9 @@ async def pcm_to_ogg(pcm: bytes, rate: int = TTS_RATE) -> bytes:
 
 async def transcribe_ogg(data: bytes, api_key: str = "", hint: str = "") -> str:
     """Распознать голосовое сообщение: Fal (ключ картинок) или Groq. Без OpenAI."""
-    from app.voice.fal_stt import make_fal_or_groq
+    from app.voice.fal_stt import make_stt
 
-    stt = make_fal_or_groq()
+    stt = make_stt()
     if not stt.enabled:
         raise SttError("Распознавание речи не настроено: нет IMAGE_API_KEY и GROQ_API_KEY")
     pcm = await ogg_to_pcm(data)
