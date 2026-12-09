@@ -138,10 +138,13 @@ class FallbackStt:
 
     Пустой текст — не сбой: тишину и шум распознавание честно вернёт пустым, и
     второй провайдер не нужен. Сбой (сеть, 5xx, таймаут) — повод для запасного.
+    Провайдер, который только что упал, на время убирается из начала цепочки:
+    иначе каждая реплика снова ждёт медленный/сломанный сервис.
     """
 
     def __init__(self, *providers: object) -> None:
         self.providers = [p for p in providers if p is not None and getattr(p, "enabled", False)]
+        self._down_until: dict[str, float] = {}
 
     @property
     def names(self) -> list[str]:
@@ -158,21 +161,55 @@ class FallbackStt:
         return bool(self.providers)
 
     def status(self) -> dict[str, object]:
-        return {"provider": self.name, "enabled": self.enabled, "chain": self.names}
+        now = time.monotonic()
+        return {
+            "provider": self.name,
+            "enabled": self.enabled,
+            "chain": self.names,
+            "down": [name for name, until in self._down_until.items() if until > now],
+        }
+
+    def _mark_down(self, provider: object, seconds: float) -> None:
+        self._down_until[str(getattr(provider, "name", "?"))] = time.monotonic() + seconds
 
     async def transcribe(self, pcm: bytes, sample_rate: int = 16000, hint: str = "", *, tail: bool = False, language: str = "ru") -> SttResult:
+        now = time.monotonic()
+        order = [p for p in self.providers if self._down_until.get(str(getattr(p, "name", "?")), 0.0) <= now]
+        # Все провайдеры «отдыхают» — всё равно пробуем: лучше шанс, чем молчание.
+        if not order:
+            order = list(self.providers)
         last: Exception | None = None
-        for provider in self.providers:
+        for provider in order:
+            started = time.monotonic()
             try:
-                return await provider.transcribe(pcm, sample_rate, hint, tail=tail, language=language)  # type: ignore[attr-defined]
-            except Exception as exc:
+                result = await provider.transcribe(pcm, sample_rate, hint, tail=tail, language=language)  # type: ignore[attr-defined]
+                self._down_until.pop(str(getattr(provider, "name", "?")), None)
+                logger.info("STT %s: %.1f с, символов %d", getattr(provider, "name", "?"), time.monotonic() - started, len(result.text))
+                return result
+            except FalAccessError as exc:
+                # Ключ не принят — повторять бессмысленно, второй провайдер нужен надолго.
+                self._mark_down(provider, 600)
                 last = exc
-                logger.warning("STT %s не удался: %s", getattr(provider, "name", "?"), exc)
+                logger.warning("STT %s: ключ не принят: %s", getattr(provider, "name", "?"), exc)
+            except Exception as exc:
+                self._mark_down(provider, 120)
+                last = exc
+                logger.warning("STT %s не удался (%.1f с): %s", getattr(provider, "name", "?"), time.monotonic() - started, exc)
         raise SttError(str(last or "Распознавание речи не настроено"))
 
 
-def make_fal_or_groq():
-    """Автовыбор с откатом: Fal (ключ картинок) → Groq, или наоборот, если задан провайдер."""
+_stt_singleton: FallbackStt | None = None
+
+
+def make_fal_or_groq() -> FallbackStt:
+    """Автовыбор с откатом: Fal (ключ картинок) → Groq, или наоборот, если задан провайдер.
+
+    Экземпляр один на процесс: иначе «провайдер отдыхает» сбрасывалось бы на
+    каждом новом звонке, и первая же реплика снова ждала сломанный сервис.
+    """
+    global _stt_singleton
+    if _stt_singleton is not None:
+        return _stt_singleton
     from config import settings
     from app.voice.stt import GroqStt
 
@@ -188,5 +225,7 @@ def make_fal_or_groq():
     known = [p for p in chain if p is not None]
     if not known:
         # Понятная ошибка вместо тишины: в сессии это станет «распознавание недоступно».
-        return FallbackStt(GroqStt(""))
-    return FallbackStt(*known)
+        _stt_singleton = FallbackStt(GroqStt(""))
+    else:
+        _stt_singleton = FallbackStt(*known)
+    return _stt_singleton

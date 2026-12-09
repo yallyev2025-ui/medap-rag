@@ -70,8 +70,10 @@ async def main() -> None:
     class Boom:
         name = "boom"
         enabled = True
+        calls = 0
 
         async def transcribe(self, *args, **kwargs):
+            Boom.calls += 1
             raise SttError("нет связи")
 
     class Good:
@@ -85,6 +87,8 @@ async def main() -> None:
     ok(chain.name == "boom>good" and chain.enabled, "цепочка провайдеров видна в статусе")
     ok((await chain.transcribe(pcm)).text == "ответ", "при сбое первого сработал второй")
     ok(chain.status()["provider"] == "boom>good", "status для /ready")
+    ok("boom" in (chain.status()["down"] or []), "упавший провайдер помечен как отдыхающий")
+    ok((await chain.transcribe(pcm)).text == "ответ" and Boom.calls == 1, "следующая реплика не ждёт сломанный сервис снова")
 
     class Quiet:
         name = "quiet"

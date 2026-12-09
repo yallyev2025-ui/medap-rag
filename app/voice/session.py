@@ -480,7 +480,11 @@ class VoiceSession:
             # потеряются между окном и хвостом.
             pending = [task for task in self._window_tasks if not task.done()]
             if pending:
-                await asyncio.wait(pending, timeout=vc.STT_TIMEOUT_TAIL * 2)
+                # Ждём окна не дольше 3 с: раньше здесь стояло 30 с, и при
+                # медленном провайдере человек ждал ответа полминуты. Хвост
+                # всё равно покрывает последние слова, а опоздавшие окна
+                # отбрасываются по generation.
+                await asyncio.wait(pending, timeout=min(3.0, vc.STT_TIMEOUT_TAIL))
             partials = [self._partials[i] for i in sorted(self._partials)]
             if pcm:
                 try:
@@ -503,6 +507,9 @@ class VoiceSession:
             if generation != self._generation:
                 return
             self._last_stt_ms = (time.monotonic() - started) * 1000
+            # Поздние окна этой же реплики больше не должны присылать partial:
+            # финальный текст уже готов и уходит на сайт.
+            self._generation += 1
             self._partials = {}
             self.turn_id += 1
             self._cancelled_turn = None
@@ -572,8 +579,24 @@ class VoiceSession:
                     if response.status_code != 200:
                         body = (await response.aread()).decode("utf-8", "ignore")[:300]
                         logger.warning("call/turn %s: %s", response.status_code, body)
-                        code = "budget_exhausted" if response.status_code in (402, 403) else "llm_failed"
-                        await self._send(protocol.error(code, "Не получилось ответить, попробуйте ещё раз.", retryable=True, turn_id=turn_id))
+                        # Показываем то, что ответил сайт: раньше любой 403
+                        # превращался в «лимит голоса исчерпан», даже когда
+                        # причина была совсем другой.
+                        detail = ""
+                        try:
+                            parsed_body = json.loads(body)
+                            detail = str(parsed_body.get("error") or "")
+                        except (ValueError, AttributeError):
+                            detail = ""
+                        code = "budget_exhausted" if response.status_code == 402 else "call_failed"
+                        await self._send(
+                            protocol.error(
+                                code,
+                                detail or "Не получилось ответить, попробуйте ещё раз.",
+                                retryable=response.status_code in (402, 429) or response.status_code >= 500,
+                                turn_id=turn_id,
+                            )
+                        )
                         await self._send({"t": "turn_end", "turnId": turn_id, "reason": "error"})
                         await self._set_state("listening")
                         return
