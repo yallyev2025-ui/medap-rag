@@ -14,9 +14,11 @@ from __future__ import annotations
 import asyncio
 import logging
 
-from fastapi import APIRouter, WebSocket, WebSocketDisconnect
+from fastapi import APIRouter, HTTPException, Response, WebSocket, WebSocketDisconnect
 
+from app.voice import audio_store
 from app.voice import config as vc
+from app.voice import fal_stt as fal_mod
 from app.voice import protocol
 from app.voice.call_link import verify_call_token
 from app.voice.session import VoiceSession, make_stt
@@ -25,6 +27,24 @@ from app.voice.tts import get_tts
 logger = logging.getLogger(__name__)
 
 router = APIRouter()
+
+
+@router.get("/voice/audio/{name}")
+async def voice_audio(name: str) -> Response:
+    """Фрагмент речи по короткой случайной ссылке: его забирает Fal.
+
+    Ссылка живёт 5 минут и нигде не публикуется, кроме запроса к Fal. Куки и
+    авторизация не нужны: распознаватель — внешний сервис. Расширение `.wav`
+    в конце — чтобы распознаватель сразу видел формат.
+    """
+    key = name[:-4] if name.endswith(".wav") else name
+    if not (16 <= len(key) <= 64):
+        raise HTTPException(status_code=404)
+    data = audio_store.get(key)
+    if data is None:
+        raise HTTPException(status_code=404)
+    return Response(content=data, media_type="audio/wav", headers={"cache-control": "no-store"})
+
 
 _active = 0
 _active_lock = asyncio.Lock()
@@ -93,6 +113,12 @@ async def voice_ws(ws: WebSocket) -> None:
     if verdict is None:
         await ws.close(code=1008, reason="bad token")
         return
+    # Публичный адрес бота: по нему Fal заберёт файл, если его хранилище
+    # недоступно. Приходит в Host прокси; локально не используется.
+    host = (ws.headers.get("host") or "").strip()
+    if host:
+        proto = (ws.headers.get("x-forwarded-proto") or "https").split(",")[0].strip() or "https"
+        fal_mod.set_public_base(f"{proto}://{host}")
     site = _site_url(settings)
     if not site:
         await ws.close(code=1011, reason="site url not configured")

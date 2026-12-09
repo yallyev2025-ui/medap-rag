@@ -14,7 +14,8 @@ import sys
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from app.voice import config as vc  # noqa: E402
+from app.voice import audio_store, config as vc  # noqa: E402
+from app.voice import fal_stt as fal_mod  # noqa: E402
 from app.voice.fal_stt import FalAccessError, FalStt, FallbackStt  # noqa: E402
 from app.voice.stt import SttError, SttResult  # noqa: E402
 
@@ -80,6 +81,11 @@ async def main() -> None:
     # Все попытки пусты — возвращаем пусто (это уже настоящая тишина).
     empty = FakeFal(["", ""])
     ok((await empty.transcribe(pcm, 16000)).text == "", "пусто только после всех попыток")
+    ok("пустой текст" in str(empty.status().get("error", "")), "причина видна в /ready")
+
+    good = FakeFal()
+    await good.transcribe(pcm, 16000)
+    ok(not good.status().get("error"), "успех очищает прошлую ошибку")
 
     class Denied(FakeFal):
         async def _request(self, payload: dict) -> str:
@@ -103,6 +109,16 @@ async def main() -> None:
         ok(True, "без ключа понятная ошибка, без сети")
     else:
         ok(False, "без ключа должна быть ошибка")
+
+    # Свой публичный адрес: файл живёт в памяти и отдаётся по случайной ссылке.
+    fal_mod.set_public_base("https://bot.test")
+    own = FalStt("test-key")
+    url = await own._upload(b"RIFF-data")
+    ok(url.startswith("https://bot.test/voice/audio/") and url.endswith(".wav"), "свой адрес — первый способ доставки")
+    key = url.rsplit("/", 1)[-1].removesuffix(".wav")
+    ok(audio_store.get(key) == b"RIFF-data", "файл реально сохранён")
+    ok(audio_store.get(key, now=10**9) is None, "ссылка истекает")
+    fal_mod.set_public_base("")
 
     ok(vc.greeting_for("talk").startswith("Привет! Я Импульс"), "приветствие называет ассистента")
     ok("экзамен" in vc.greeting_for("exam"), "в экзамене своя фраза")

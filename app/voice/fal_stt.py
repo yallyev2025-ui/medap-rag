@@ -20,14 +20,26 @@ import base64
 import logging
 import time
 
+from app.voice import audio_store
 from app.voice import config as vc
 from app.voice.stt import SttError, SttResult, clean_text, wav_bytes
 
 logger = logging.getLogger(__name__)
 
 FAL_WHISPER = "fal-ai/whisper"
-# Официальный адрес загрузки файлов fal (как в fal_client): gcs, не fal-cdn-v3.
-FAL_STORAGE_INITIATE = "https://rest.fal.ai/storage/upload/initiate"
+# Загрузка файлов — как в официальном fal_client: сначала v3 CDN (основной
+# путь), затем gcs-хранилище. Оба адреса на rest.fal.ai отвечают, проверено.
+FAL_REST = "https://rest.fal.ai"
+FAL_CDN = "https://v3.fal.media"
+
+# Публичный адрес бота (ставится на входе WS): по нему Fal может забрать файл
+# с нашего домена, если его собственное хранилище недоступно.
+_public_base = ""
+
+
+def set_public_base(value: str) -> None:
+    global _public_base
+    _public_base = value.rstrip("/")
 
 
 class FalAccessError(SttError):
@@ -44,13 +56,18 @@ class FalStt:
         self.base_url = base_url.rstrip("/")
         self.model = model
         self.timeout = timeout
+        self.last_error = ""
 
     @property
     def enabled(self) -> bool:
         return bool(self.api_key)
 
     def status(self) -> dict[str, object]:
-        return {"provider": "fal" if self.enabled else "off", "enabled": self.enabled, "chain": ["fal"] if self.enabled else []}
+        result: dict[str, object] = {"provider": "fal" if self.enabled else "off", "enabled": self.enabled, "chain": ["fal"] if self.enabled else []}
+        if self.last_error:
+            # Причина видна в /ready без доступа к логам (без ключей).
+            result["error"] = self.last_error[:400]
+        return result
 
     async def transcribe(self, pcm: bytes, sample_rate: int = 16000, hint: str = "", *, tail: bool = False, language: str = "ru") -> SttResult:
         if not self.enabled:
@@ -73,19 +90,23 @@ class FalStt:
         except FalAccessError:
             raise
         except Exception as exc:
+            self.last_error = f"upload: {exc}"
             logger.warning("Fal STT: загрузка файла не удалась: %s", exc)
 
         for variant in variants if file_url else []:
             text = await self._try({**variant, "audio_url": file_url}, "file")
             if text:
+                self.last_error = ""
                 return self._result(text, seconds)
 
         # Запасной путь: data-URL (быстрый, но не всякий разбор его принимает).
         data_url = "data:audio/wav;base64," + base64.b64encode(wav).decode("ascii")
         text = await self._try({**variants[0], "audio_url": data_url}, "data-url")
         if text:
+            self.last_error = ""
             return self._result(text, seconds)
 
+        self.last_error = self.last_error or "пустой текст после всех попыток"
         logger.warning("Fal STT: все попытки вернули пустой текст (речь %.1f с)", seconds)
         return SttResult("", "fal", seconds, max(0.0, seconds), 0.0)
 
@@ -124,30 +145,95 @@ class FalStt:
         return text
 
     async def _upload(self, wav: bytes) -> str:
-        """Файл → ссылка в хранилище fal. Основной путь доставки звука."""
+        """Файл → ссылка.
+
+        Порядок: свой публичный адрес (быстро и не зависит от хранилища Fal),
+        затем v3 CDN (как официальный fal_client), затем gcs-хранилище.
+        """
+        errors: list[str] = []
+        if _public_base:
+            try:
+                key = audio_store.put(wav)
+                return f"{_public_base}/voice/audio/{key}.wav"
+            except Exception as exc:
+                errors.append(f"self: {exc}")
+                logger.warning("Fal STT: свой адрес не сработал: %s", exc)
         import httpx
 
-        headers = {"Authorization": f"Key {self.api_key}", "Accept": "application/json"}
         async with httpx.AsyncClient(timeout=self.timeout) as client:
-            init = await client.post(
-                FAL_STORAGE_INITIATE,
-                params={"storage_type": "gcs"},
-                headers={**headers, "Content-Type": "application/json"},
-                json={"file_name": "call.wav", "content_type": "audio/wav"},
-            )
-            if init.status_code in (401, 403):
-                raise FalAccessError(f"Fal storage {init.status_code}: ключ не принят")
-            if init.status_code >= 400:
-                raise SttError(f"Fal storage {init.status_code}: {init.text[:200]}")
-            data = init.json()
-            upload_url = str(data.get("upload_url") or "")
-            file_url = str(data.get("file_url") or "")
-            if not upload_url or not file_url:
-                raise SttError("Fal storage не вернул адреса загрузки")
-            put = await client.put(upload_url, content=wav, headers={"Content-Type": "audio/wav"})
-            if put.status_code >= 400:
-                raise SttError(f"Fal upload {put.status_code}: {put.text[:200]}")
-            return file_url
+            try:
+                return await self._upload_v3(client, wav)
+            except FalAccessError:
+                raise
+            except Exception as exc:
+                errors.append(f"v3: {exc}")
+                logger.warning("Fal STT: v3 CDN не принял файл: %s", exc)
+            try:
+                return await self._upload_gcs(client, wav)
+            except FalAccessError:
+                raise
+            except Exception as exc:
+                errors.append(f"gcs: {exc}")
+                logger.warning("Fal STT: gcs-хранилище не приняло файл: %s", exc)
+        raise SttError("; ".join(errors)[:400] or "Fal storage недоступен")
+
+    async def _token(self, client) -> tuple[str, str]:
+        """Короткий токен CDN: без него v3.fal.media не примет файл."""
+        response = await client.post(
+            f"{FAL_REST}/storage/auth/token",
+            params={"storage_type": "fal-cdn-v3"},
+            headers={"Authorization": f"Key {self.api_key}", "Accept": "application/json", "Content-Type": "application/json"},
+            json={},
+        )
+        if response.status_code in (401, 403):
+            raise FalAccessError(f"Fal token {response.status_code}: ключ не принят")
+        if response.status_code >= 400:
+            raise SttError(f"Fal token {response.status_code}: {response.text[:200]}")
+        data = response.json()
+        token = str(data.get("token") or "")
+        token_type = str(data.get("token_type") or "Bearer")
+        if not token:
+            raise SttError("Fal token не вернул токен")
+        return token, token_type
+
+    async def _upload_v3(self, client, wav: bytes) -> str:
+        token, token_type = await self._token(client)
+        response = await client.post(
+            f"{FAL_CDN}/files/upload",
+            content=wav,
+            headers={
+                "Authorization": f"{token_type} {token}",
+                "Content-Type": "audio/wav",
+                "X-Fal-File-Name": "call.wav",
+            },
+        )
+        if response.status_code >= 400:
+            raise SttError(f"Fal v3 upload {response.status_code}: {response.text[:200]}")
+        access = str(response.json().get("access_url") or "")
+        if not access:
+            raise SttError("Fal v3 не вернул ссылку")
+        return access
+
+    async def _upload_gcs(self, client, wav: bytes) -> str:
+        init = await client.post(
+            f"{FAL_REST}/storage/upload/initiate",
+            params={"storage_type": "gcs"},
+            headers={"Authorization": f"Key {self.api_key}", "Accept": "application/json", "Content-Type": "application/json"},
+            json={"file_name": "call.wav", "content_type": "audio/wav"},
+        )
+        if init.status_code in (401, 403):
+            raise FalAccessError(f"Fal storage {init.status_code}: ключ не принят")
+        if init.status_code >= 400:
+            raise SttError(f"Fal storage {init.status_code}: {init.text[:200]}")
+        data = init.json()
+        upload_url = str(data.get("upload_url") or "")
+        file_url = str(data.get("file_url") or "")
+        if not upload_url or not file_url:
+            raise SttError("Fal storage не вернул адреса загрузки")
+        put = await client.put(upload_url, content=wav, headers={"Content-Type": "audio/wav"})
+        if put.status_code >= 400:
+            raise SttError(f"Fal upload {put.status_code}: {put.text[:200]}")
+        return file_url
 
 
 class FallbackStt:
@@ -173,7 +259,14 @@ class FallbackStt:
         return bool(self.providers)
 
     def status(self) -> dict[str, object]:
-        return {"provider": self.name, "enabled": self.enabled, "chain": self.names}
+        result: dict[str, object] = {"provider": self.name, "enabled": self.enabled, "chain": self.names}
+        if self.providers:
+            sub = getattr(self.providers[0], "status", None)
+            if callable(sub):
+                info = sub()
+                if info.get("error"):
+                    result["error"] = info["error"]
+        return result
 
     async def transcribe(self, pcm: bytes, sample_rate: int = 16000, hint: str = "", *, tail: bool = False, language: str = "ru") -> SttResult:
         last: Exception | None = None
