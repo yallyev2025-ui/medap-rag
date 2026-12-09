@@ -50,6 +50,9 @@ SILERO_QUEUE = 8
 TTS_CACHE_MB = 256
 TTS_MAX_CHARS = 300
 TTS_TIMEOUT = 8.0
+# Inworld TTS 1.5 на ключе Fal: живые русские голоса. Silero — запасной.
+INWORLD_TTS_MODEL = "fal-ai/inworld-tts"
+INWORLD_TTS_TIMEOUT = 20.0
 
 # --- WebSocket-сессия ---------------------------------------------------------
 # Это не продуктовый лимит, а защита памяти: одна зависшая вкладка не должна

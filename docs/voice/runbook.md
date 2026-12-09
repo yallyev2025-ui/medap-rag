@@ -13,6 +13,7 @@
 | Распознавание | — (только Fal) | `fal-ai/whisper` на `IMAGE_API_KEY`; Groq убран 09.12.2026 |
 | Как звук уходит в Fal | — | файл: свой публичный адрес `/voice/audio/<key>.wav` (5 мин), затем v3 CDN, затем gcs; data-URL — запасной |
 | Ключ Fal (он же для картинок) | `IMAGE_API_KEY` | — |
+| Синтез речи | `TTS_PROVIDER=inworld/silero` | `inworld` (Inworld TTS 1.5 на Fal, голоса ru: Svetlana/Elena/Dmitry/Nikolai); Silero — запасной. Клонирование голоса через Fal недоступно — только готовые голоса |
 | Адрес сайта для `medap-rag` | `SLIDES_SITE_URL` | — |
 | Общий секрет | сайт: `MEDAP_RAG_SERVICE_TOKEN`, бот: `SERVICE_TOKEN` | должны совпадать |
 
@@ -38,6 +39,7 @@
 | Симптом | Причина | Действие |
 |---|---|---|
 | «Не расслышал» на любой громкости, и с пробелом тоже | STT не принял звук: ключ, формат или таймаут | `/ready` → `voice.stt.error` (последняя причина) и лог `Fal STT`: свой адрес / v3 / gcs / data-url и что ответил Fal |
+| `voice.tts` показывает `inworld+silero` | — | основной Inworld, при сбое говорит Silero; причина — в `primary.error` |
 | `voice.tts.provider = not_loaded` | Silero не загрузилась: нет `omegaconf`, нет весов или сети | `/ready` → `voice.tts.error`; в образе должен стоять `omegaconf` (см. `requirements.txt`); пересобрать бота |
 | WS закрывается 1008 | неверный/просроченный токен | открыть звонок заново из Telegram; проверить общий секрет |
 | 1013 «too many sessions» | лимит `WS_MAX_SESSIONS` | подождать или поднять лимит после замера RAM |

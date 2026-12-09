@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import os
 import logging
 import math
 import threading
@@ -322,17 +323,72 @@ class SileroTts:
         return result
 
 
-_singleton: SileroTts | None = None
+class TtsChain:
+    """Основной синтез (Inworld) и запасной (Silero) в одной подписи.
+
+    Возвращает звук первого, кто ответил. Сбой или пустой ответ основного —
+    не повод молчать: звонок продолжается голосом Silero.
+    """
+
+    def __init__(self, primary: object | None, fallback: object | None) -> None:
+        self.primary = primary
+        self.fallback = fallback
+
+    @property
+    def enabled(self) -> bool:
+        return self.primary is not None or bool(getattr(self.fallback, "enabled", False))
+
+    @property
+    def name(self) -> str:
+        if self.primary is not None:
+            return str(getattr(self.primary, "name", "?")) + "+" + str(getattr(self.fallback, "name", "?"))
+        return str(getattr(self.fallback, "name", "none"))
+
+    async def synth(self, text: str, voice: str, rate: float = 1.0, **kwargs: object) -> TtsResult | None:
+        if self.primary is not None:
+            try:
+                result = await self.primary.synth(text, voice, rate, **kwargs)  # type: ignore[attr-defined]
+                if result is not None:
+                    return result
+                logger.warning("%s не озвучил фразу, пробую Silero", getattr(self.primary, "name", "?"))
+            except Exception as exc:
+                logger.warning("%s TTS не удался: %s", getattr(self.primary, "name", "?"), exc)
+        if self.fallback is not None:
+            return await self.fallback.synth(text, voice, rate, **kwargs)  # type: ignore[attr-defined]
+        return None
+
+    async def warmup(self) -> None:
+        for provider in (self.primary, self.fallback):
+            if provider is None:
+                continue
+            try:
+                await provider.warmup()  # type: ignore[attr-defined]
+            except Exception as exc:
+                logger.warning("Прогрев %s не удался: %s", getattr(provider, "name", "?"), exc)
+
+    def stats(self) -> dict[str, object]:
+        return {
+            "provider": self.name,
+            "primary": self.primary.stats() if self.primary is not None else None,  # type: ignore[attr-defined]
+            "fallback": self.fallback.stats() if self.fallback is not None else None,  # type: ignore[attr-defined]
+        }
+
+
+_singleton: object | None = None
 _singleton_lock = threading.Lock()
 
 
-def get_tts() -> SileroTts:
-    """Один экземпляр Silero на процесс: WS-звонок и Telegram-бот делят модель и кэш."""
+def get_tts():
+    """Один экземпляр на процесс: WS-звонок и Telegram-бот делят модели и кэш.
+
+    По умолчанию — Inworld через Fal, Silero в запасе. `TTS_PROVIDER=silero`
+    оставляет только локальный синтез.
+    """
     global _singleton
     if _singleton is None:
         with _singleton_lock:
             if _singleton is None:
-                _singleton = SileroTts(
+                silero = SileroTts(
                     model_id=vc.SILERO_MODEL_ID,
                     fallback_model_id=vc.SILERO_FALLBACK_MODEL_ID,
                     sample_rate=vc.SILERO_SAMPLE_RATE,
@@ -344,6 +400,19 @@ def get_tts() -> SileroTts:
                     timeout=vc.TTS_TIMEOUT,
                     enabled=True,
                 )
+                provider = (os.getenv("TTS_PROVIDER") or "inworld").strip().lower()
+                primary = None
+                if provider != "silero":
+                    try:
+                        from config import settings
+
+                        if settings.IMAGE_API_KEY:
+                            from app.voice.inworld_tts import InworldTts
+
+                            primary = InworldTts(settings.IMAGE_API_KEY, settings.IMAGE_BASE_URL, vc.INWORLD_TTS_MODEL, vc.INWORLD_TTS_TIMEOUT)
+                    except Exception as exc:
+                        logger.warning("Inworld TTS не подключился, остаётся Silero: %s", exc)
+                _singleton = TtsChain(primary, silero) if primary is not None else silero
     return _singleton
 
 

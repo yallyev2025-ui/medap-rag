@@ -105,6 +105,9 @@ class VoiceSession:
         self.exam_state: dict[str, object] = {"answers": [], "followups": 0}
         self.first_turn = False
         self.greeted = False
+        # Push-to-talk: пока пробел/кнопка нажаты, реплику завершает отпускание,
+        # а не тишина. На ноутбуке и ПК это единственный режим.
+        self.ptt = False
 
         self.vad = SileroVad(vc.VAD_THRESHOLD, sample_rate)
         self.energy = not self.vad.ready
@@ -312,9 +315,11 @@ class VoiceSession:
                 await self._greet()
             return
         if message.t == "ptt_start":
+            self.ptt = True
             await self._begin_speech()
             return
         if message.t == "ptt_end":
+            self.ptt = False
             await self._end_speech("ptt")
             return
         if message.t == "speech_start":
@@ -376,6 +381,14 @@ class VoiceSession:
     async def _frame_step(self, frame: bytes) -> None:
         prob = self.vad.prob(frame)
         voiced = prob >= (0.25 if self.energy else vc.VAD_THRESHOLD)
+        if self.ptt:
+            # Пробел/кнопка: копим всё, что говорят, и не режем по тишине.
+            if self._capturing:
+                self._speech.extend(frame)
+                self._maybe_window()
+                if len(self._speech) > self._speech_cap:
+                    await self._end_speech("overflow")
+            return
         event = self.endpointer.feed(voiced, 32)
         if not self.endpointer.active:
             self._remember_preroll(frame)
