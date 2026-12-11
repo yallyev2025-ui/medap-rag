@@ -16,6 +16,7 @@ PYTEST_FILES = [
     "scripts/test_versions.py",
     "scripts/test_book_admin.py",
     "scripts/test_verification.py",
+    "scripts/test_semantic.py",
     "scripts/test_reranker_switch.py",
     "scripts/test_security_boundaries.py",
 ]
