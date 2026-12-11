@@ -123,7 +123,7 @@ async def voice_ws(ws: WebSocket) -> None:
         return
     # Публичный адрес бота: по нему Fal заберёт файл, если его хранилище
     # недоступно. Приходит в Host прокси; локально не используется.
-    host = (ws.headers.get("host") or "").strip()
+    host = (ws.headers.get("x-forwarded-host") or ws.headers.get("host") or "").split(",")[0].strip()
     if host:
         proto = (ws.headers.get("x-forwarded-proto") or "https").split(",")[0].strip() or "https"
         fal_mod.set_public_base(f"{proto}://{host}")

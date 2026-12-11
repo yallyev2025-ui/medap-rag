@@ -13,7 +13,7 @@ import threading
 import time
 
 TTL_SECONDS = 300
-_MAX_ITEMS = 8
+_MAX_ITEMS = 64
 
 _lock = threading.Lock()
 _items: dict[str, tuple[bytes, float]] = {}

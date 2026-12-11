@@ -542,16 +542,20 @@ class VoiceSession:
                 except Exception as exc:
                     logger.warning("STT хвоста не удался (%s): %s", getattr(self.stt, "name", "?"), exc)
                     if not partials:
-                        await self._send(protocol.error("stt_failed", "Не расслышал, повторите, пожалуйста.", retryable=True))
-                        await self._set_state("listening")
+                        # Пока распознавание шло, человек мог начать новую
+                        # реплику. Её ошибку не приписываем прошлому ходу.
+                        if generation == self._generation:
+                            await self._send(protocol.error("stt_failed", "Не расслышал, повторите, пожалуйста.", retryable=True))
+                            await self._set_state("listening")
                         return
             parts = [p for p in partials + ([text] if text else []) if p]
             final = ""
             for part in parts:
                 final = stt_mod.merge_texts(final, part)
             if not final:
-                await self._send(protocol.error("stt_empty", "Не расслышал: говорите ближе к микрофону.", retryable=True))
-                await self._set_state("listening")
+                if generation == self._generation:
+                    await self._send(protocol.error("stt_empty", "Не расслышал: говорите ближе к микрофону.", retryable=True))
+                    await self._set_state("listening")
                 return
             if generation != self._generation:
                 return

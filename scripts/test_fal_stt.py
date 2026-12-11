@@ -37,7 +37,7 @@ class FakeFal(FalStt):
         self.uploaded = b""
         self.uploads = 0
 
-    async def _upload(self, wav: bytes) -> str:
+    async def _upload_storage(self, wav: bytes) -> str:
         self.uploads += 1
         if self.upload_error is not None:
             raise self.upload_error
@@ -63,14 +63,13 @@ async def main() -> None:
     ok(first["chunk_level"] == "none", "первый набор — без тайм-кодов")
     ok(first["prompt"] == "медицинские термины", "подсказка терминов передана")
 
-    # Пустой ответ первого набора — пробуем второй, а не отдаём пусто.
+    # Пустой ответ файлового маршрута — пробуем data-URL, а не отдаём пусто.
     retry = FakeFal(["", "  Воспаление  "])
     got = await retry.transcribe(pcm, 16000)
-    ok(got.text == "Воспаление", "пустой ответ не принят: повтор с другими параметрами")
-    ok(retry.payloads[-1]["chunk_level"] == "segment", "второй набор — segment")
-    ok("prompt" not in retry.payloads[-1], "во второй попытке подсказка не мешает")
+    ok(got.text == "Воспаление", "пустой ответ не принят: пробуем следующий маршрут")
+    ok(str(retry.payloads[-1]["audio_url"]).startswith("data:audio/wav;base64,"), "второй маршрут — data-URL")
 
-    # Загрузка файла не удалась — остаётся data-URL.
+    # Хранилище не удалось — остаётся data-URL.
     fallback = FakeFal(upload_error=SttError("storage недоступен"))
     got = await fallback.transcribe(pcm, 16000)
     ok(got.text == "Какие стадии воспаления?", "после сбоя загрузки распознано через data-URL")
@@ -112,11 +111,13 @@ async def main() -> None:
 
     # Свой публичный адрес: файл живёт в памяти и отдаётся по случайной ссылке.
     fal_mod.set_public_base("https://bot.test")
-    own = FalStt("test-key")
-    url = await own._upload(b"RIFF-data")
-    ok(url.startswith("https://bot.test/voice/audio/") and url.endswith(".wav"), "свой адрес — первый способ доставки")
-    key = url.rsplit("/", 1)[-1].removesuffix(".wav")
-    ok(audio_store.get(key) == b"RIFF-data", "файл реально сохранён")
+    own = FakeFal()
+    await own.transcribe(pcm, 16000)
+    first_url = str(own.payloads[0]["audio_url"])
+    ok(first_url.startswith("https://bot.test/voice/audio/") and first_url.endswith(".wav"), "свой адрес — первый маршрут")
+    key = first_url.rsplit("/", 1)[-1].removesuffix(".wav")
+    saved = audio_store.get(key)
+    ok(saved is not None and saved[:4] == b"RIFF", "файл реально сохранён")
     ok(audio_store.get(key, now=10**9) is None, "ссылка истекает")
     fal_mod.set_public_base("")
 

@@ -16,13 +16,14 @@ data-URL остаётся запасным.
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import logging
 import time
 
 from app.voice import audio_store
 from app.voice import config as vc
-from app.voice.stt import SttError, SttResult, clean_text, wav_bytes
+from app.voice.stt import SttError, SttResult, clean_text, merge_texts, wav_bytes
 
 logger = logging.getLogger(__name__)
 
@@ -70,94 +71,124 @@ class FalStt:
         return result
 
     async def transcribe(self, pcm: bytes, sample_rate: int = 16000, hint: str = "", *, tail: bool = False, language: str = "ru") -> SttResult:
+        """PCM16 → текст. Длинную реплику режем на окна и распознаём параллельно.
+
+        Почему окна: Fal Whisper уверенно отвечает на 10-секундный кусок, а
+        тридцатисекундный целиком упирался в таймаут и возвращал пустой текст.
+        Окна перекрываются на 0,4 с, поэтому стык фраз не теряется.
+        """
         if not self.enabled:
             raise SttError("IMAGE_API_KEY не задан: распознавание Fal выключено")
         if not pcm:
             return SttResult("", "fal", 0.0, 0.0, 0.0)
         seconds = len(pcm) / 2 / sample_rate if sample_rate else 0.0
-        wav = wav_bytes(pcm, sample_rate)
-        base: dict[str, object] = {"task": "transcribe", "language": language, "batch_size": 64}
-        # Первый набор — рекомендованный для качества; второй — другой режим
-        # разбивки, если первый вернул пусто.
-        variants: list[dict[str, object]] = [
-            {**base, "chunk_level": "none", **({"prompt": hint[:400]} if hint else {})},
-            {**base, "chunk_level": "segment"},
-        ]
-
-        file_url = ""
-        try:
-            file_url = await self._upload(wav)
-        except FalAccessError:
-            raise
-        except Exception as exc:
-            self.last_error = f"upload: {exc}"
-            logger.warning("Fal STT: загрузка файла не удалась: %s", exc)
-
-        for variant in variants if file_url else []:
-            text = await self._try({**variant, "audio_url": file_url}, "file")
-            if text:
-                self.last_error = ""
-                return self._result(text, seconds)
-
-        # Запасной путь: data-URL (быстрый, но не всякий разбор его принимает).
-        data_url = "data:audio/wav;base64," + base64.b64encode(wav).decode("ascii")
-        text = await self._try({**variants[0], "audio_url": data_url}, "data-url")
+        if seconds <= 0:
+            return SttResult("", "fal", 0.0, 0.0, 0.0)
+        plan = self._chunk_plan(len(pcm), sample_rate)
+        if len(plan) <= 1:
+            text = await self._transcribe_audio(pcm, sample_rate, hint, language)
+        else:
+            sem = asyncio.Semaphore(max(1, int(vc.FAL_STT_MAX_PARALLEL)))
+            async def one(part: bytes) -> str:
+                async with sem:
+                    return await self._transcribe_audio(part, sample_rate, hint, language)
+            pieces = await asyncio.gather(*(one(pcm[a:b]) for a, b in plan))
+            text = ""
+            for piece in pieces:
+                text = merge_texts(text, piece)
         if text:
             self.last_error = ""
+            logger.info("Fal STT: %.1f с речи, окон %d, символов %d", seconds, len(plan), len(text))
             return self._result(text, seconds)
-
         self.last_error = self.last_error or "пустой текст после всех попыток"
-        logger.warning("Fal STT: все попытки вернули пустой текст (речь %.1f с)", seconds)
+        logger.warning("Fal STT: все маршруты вернули пустой текст (речь %.1f с, окон %d)", seconds, len(plan))
         return SttResult("", "fal", seconds, max(0.0, seconds), 0.0)
 
-    async def _try(self, payload: dict[str, object], route: str) -> str:
+    @staticmethod
+    def _chunk_plan(total_bytes: int, sample_rate: int) -> list[tuple[int, int]]:
+        chunk = max(1, int(vc.FAL_STT_CHUNK_SECONDS * sample_rate) * 2)
+        step = max(1, int((vc.FAL_STT_CHUNK_SECONDS - vc.FAL_STT_CHUNK_OVERLAP_SECONDS) * sample_rate) * 2)
+        if total_bytes <= chunk:
+            return [(0, total_bytes)]
+        plan: list[tuple[int, int]] = []
+        start = 0
+        tiny = max(1, int(2 * sample_rate) * 2)
+        while start < total_bytes:
+            end = min(start + chunk, total_bytes)
+            # Хвост короче 2 с не отправляем отдельным окном: Whisper на нём
+            # чаще возвращает пусто или выдумывает фразу. Приклеиваем к
+            # предыдущему окну.
+            if total_bytes - end < tiny and end < total_bytes:
+                end = total_bytes
+            plan.append((start, end))
+            if end >= total_bytes:
+                break
+            start += step
+        return plan
+
+    async def _transcribe_audio(self, pcm: bytes, sample_rate: int, hint: str, language: str) -> str:
+        """Один кусок: перебираем маршруты, пока Fal не вернёт текст.
+
+        Свой адрес больше не считается рабочим «по умолчанию»: если Fal по нему
+        ничего не забрал, пробуем его хранилище и только потом data-URL. Иначе
+        одна неверная ссылка навсегда закрывала остальные способы.
+        """
+        wav = wav_bytes(pcm, sample_rate)
+        base: dict[str, object] = {"task": "transcribe", "language": language, "batch_size": 64, "chunk_level": "none"}
+        if hint:
+            base["prompt"] = hint[:400]
+        errors: list[str] = []
+
+        if _public_base:
+            try:
+                key = audio_store.put(wav)
+                # Свой адрес проверяем коротким таймаутом: если прокси не
+                # отдаёт файл Fal, не держим человекa лишние полминуты.
+                text = await self._request({**base, "audio_url": f"{_public_base}/voice/audio/{key}.wav"}, timeout=min(15.0, self.timeout))
+                if text.strip():
+                    return text
+                errors.append("свой адрес: пустой ответ")
+            except FalAccessError:
+                raise
+            except Exception as exc:
+                errors.append(f"свой адрес: {exc}")
+                logger.warning("Fal STT: свой адрес не сработал: %s", exc)
+
         try:
-            return await self._request(payload)
+            url = await self._upload_storage(wav)
+            text = await self._request({**base, "audio_url": url})
+            if text.strip():
+                return text
+            errors.append("хранилище Fal: пустой ответ")
         except FalAccessError:
             raise
         except Exception as exc:
-            logger.warning("Fal STT (%s): попытка не удалась: %s", route, exc)
-            return ""
+            errors.append(f"хранилище Fal: {exc}")
+            logger.warning("Fal STT: хранилище Fal не сработало: %s", exc)
+
+        # Запасной путь: data-URL. Для длинного куска он тяжёлый, поэтому
+        # пробуем только когда остальные маршруты уже отказали.
+        try:
+            data_url = "data:audio/wav;base64," + base64.b64encode(wav).decode("ascii")
+            text = await self._request({**base, "audio_url": data_url})
+            if text.strip():
+                return text
+            errors.append("data-url: пустой ответ")
+        except FalAccessError:
+            raise
+        except Exception as exc:
+            errors.append(f"data-url: {exc}")
+
+        detail = "; ".join(errors)
+        self.last_error = (f"пустой текст после всех попыток: {detail}" if detail else "пустой текст после всех попыток")[-400:]
+        return ""
 
     def _result(self, text: str, seconds: float) -> SttResult:
         return SttResult(clean_text(text), "fal", seconds, max(0.0, seconds), 0.0)
 
-    async def _request(self, payload: dict[str, object]) -> str:
-        import httpx
-
-        headers = {"Authorization": f"Key {self.api_key}", "Content-Type": "application/json"}
-        started = time.monotonic()
-        async with httpx.AsyncClient(timeout=self.timeout) as client:
-            response = await client.post(f"{self.base_url}/{self.model}", headers=headers, json=payload)
-        if response.status_code in (401, 403):
-            raise FalAccessError(f"Fal {response.status_code}: ключ не принят")
-        if response.status_code >= 400:
-            raise SttError(f"Fal {response.status_code}: {response.text[:200]}")
-        body = response.json()
-        text = str(body.get("text") or "")
-        took = time.monotonic() - started
-        if text.strip():
-            logger.info("Fal STT: %.1f с, символов %d", took, len(text))
-        else:
-            # Тело пустого ответа безопасно (это не текст человека): по нему видно,
-            # вернул ли Fal пустой `text` или ошибку в другом поле.
-            logger.warning("Fal STT: пустой ответ за %.1f с: %s", took, response.text[:300])
-        return text
-
-    async def _upload(self, wav: bytes) -> str:
-        """Файл → ссылка.
-
-        Порядок: свой публичный адрес (быстро и не зависит от хранилища Fal),
-        затем v3 CDN (как официальный fal_client), затем gcs-хранилище.
-        """
+    async def _upload_storage(self, wav: bytes) -> str:
+        """Файл → ссылка в хранилище Fal (v3 CDN, затем gcs)."""
         errors: list[str] = []
-        if _public_base:
-            try:
-                key = audio_store.put(wav)
-                return f"{_public_base}/voice/audio/{key}.wav"
-            except Exception as exc:
-                errors.append(f"self: {exc}")
-                logger.warning("Fal STT: свой адрес не сработал: %s", exc)
         import httpx
 
         async with httpx.AsyncClient(timeout=self.timeout) as client:
