@@ -22,7 +22,16 @@ from app.evidence.pack import build_citations
 from app.observability.context import current, current_request_id, set_workflow
 from app.llm.task_map import Task, tier_providers
 from app.observability.stages import StageLog
-from app.orchestration.router import RoutingDecision, Workflow, route
+from app.orchestration.router import (
+    INTENT_CHITCHAT,
+    INTENT_CLARIFY,
+    INTENT_MEDICAL,
+    INTENT_TRANSFORM,
+    RoutingDecision,
+    Workflow,
+    classify,
+    route,
+)
 from app.research.runner import plan_titles, research_material
 from app.research.store import RunRecord, log_research_run
 from app.verification.conflicts import detect_conflicts
@@ -62,6 +71,7 @@ from rag.generator import (
     CLINREK_PARTIAL_EVIDENCE_MARKER,
     NO_CONTEXT_ANSWER,
     OUTPUT_FORMATS,
+    OUTPUT_MARKDOWN,
     OUTPUT_PLAIN,
     PARTIAL_EVIDENCE_MARKER,
     build_history_messages,
@@ -71,9 +81,11 @@ from rag.generator import (
     document_threshold,
     generate_answer,
     generate_combined,
+    generate_conversation,
     generate_differential,
     generate_fallback,
     generate_multi,
+    generate_transform,
     relevant_chunks,
     restructure_answer,
     rewrite_query,
@@ -391,11 +403,98 @@ async def _ask(
                 question,
             )
 
+    # Семантический диспетчер: понимает произвольную речь по истории, а не
+    # только заранее известные команды. Regex остаётся быстрым путём и запасным
+    # вариантом внутри classify().
+    with stages.measure("classify") as details:
+        plan = await classify(question, turns, requested_workflow)
+        details.update(
+            intent=plan.intent,
+            needs_search=plan.needs_search,
+            source=plan.source,
+            search_query=plan.search_query,
+        )
+
+    if plan.intent == INTENT_CHITCHAT:
+        with stages.measure("conversation"):
+            answer = await generate_conversation(question, build_history_messages(turns))
+        return await _log_and_return(
+            AskResult(
+                answer=answer,
+                workflow=Workflow.SMALL_TALK.value,
+                intent="CHITCHAT",
+                has_relevant=True,
+                citations=[],
+                diagnostics=stages.as_dict(),
+                request_id=current_request_id(),
+                versions=_versions(),
+                source_mode=_derive_source_mode(source_type),
+                evidence_status="SUFFICIENT",
+                verification_status="UNVERIFIED",
+            ),
+            question,
+        )
+
+    if plan.intent == INTENT_CLARIFY:
+        return await _log_and_return(
+            AskResult(
+                answer=plan.answer_request or ASK_TOPIC_TEXT,
+                workflow=Workflow.SMALL_TALK.value,
+                intent="CLARIFY",
+                has_relevant=True,
+                citations=[],
+                diagnostics=stages.as_dict(),
+                request_id=current_request_id(),
+                versions=_versions(),
+                source_mode=_derive_source_mode(source_type),
+                evidence_status="SUFFICIENT",
+                verification_status="UNVERIFIED",
+            ),
+            question,
+        )
+
+    if plan.intent == INTENT_TRANSFORM:
+        previous = turns[-1][1] if turns else ""
+        if previous:
+            with stages.measure("transform"):
+                transformed = await generate_transform(
+                    plan.answer_request or question,
+                    previous,
+                    build_history_messages(turns[:-1]),
+                )
+            return await _log_and_return(
+                AskResult(
+                    answer=transformed.text,
+                    workflow="TRANSFORM",
+                    intent="TRANSFORM",
+                    has_relevant=True,
+                    citations=[],
+                    diagnostics=stages.as_dict(),
+                    request_id=current_request_id(),
+                    versions=_versions(),
+                    source_mode=_derive_source_mode(source_type),
+                    evidence_status="SUFFICIENT",
+                    verification_status="UNVERIFIED",
+                ),
+                question,
+            )
+        # Перерабатывать нечего — идём обычным путём, как новый вопрос.
+
     with stages.measure("routing") as details:
-        decision: RoutingDecision = route(question, requested_workflow)
+        decision: RoutingDecision = route(plan.search_query or question, requested_workflow)
         details["workflow"] = decision.workflow.value
         details["reason"] = decision.reason
     set_workflow(decision.workflow.value)
+
+    # Тему и просьбу из семантического слоя используем и для поиска, и для
+    # генерации: иначе «а механизм подробнее» уходит в модель без темы.
+    if plan.source == "model" and plan.intent == INTENT_MEDICAL:
+        resolved = plan.search_query or question
+        gen_question = (
+            f"{plan.answer_request}\n\nТема: {resolved}"
+            if plan.answer_request and plan.answer_request.lower() != resolved.lower()
+            else resolved
+        )
 
     # Уточняющий вопрос («а какие дозы?») превращаем в самостоятельный поисковый
     # запрос по истории диалога — и тип запроса определяем уже по нему.
@@ -403,6 +502,9 @@ async def _ask(
         if continuation_search is not None:
             search_query = continuation_search
             details["continuation"] = True
+        elif plan.source == "model" and plan.intent == INTENT_MEDICAL:
+            search_query = plan.search_query or question
+            details["semantic"] = True
         elif turns and needs_rewrite(question):
             search_query = await rewrite_query(question, turns)
         else:
@@ -535,6 +637,7 @@ async def _ask(
                     # работают на своих значениях и здесь не задеты.
                     top_k=top_k or settings.MENTOR_CHAT_TOP_K,
                     candidates=settings.MENTOR_CHAT_CANDIDATES,
+                    turns=turns,
                 )
                 all_chunks = chunks
                 details["research"] = research.as_dict()
@@ -743,10 +846,11 @@ async def _ask(
         details["chars"] = len(generated.text if generated else "")
         details["verified"] = generated.verified if generated else None
 
-    # «Быстрый» режим: если дешёвая модель выдала ответ полотном — один проход «перестрой форму».
-    # Принимается только результат с теми же числами и ссылками; иначе остаётся исходный ответ.
+    # «Сайт получил стену»: даже в обычном режиме один проход «перестрой форму»
+    # возвращает заголовки и списки. Принимается только результат с теми же
+    # числами и ссылками; иначе остаётся исходный ответ.
     if (
-        tier == TIER_FAST
+        (tier == TIER_FAST or fmt == OUTPUT_MARKDOWN)
         and generated is not None
         and source_type != SOURCE_CLINREK
         and generated.verified is not False
@@ -764,8 +868,7 @@ async def _ask(
     # Отказ после неудачной проверки (verified=False) сюда не относится: фрагменты нашлись и ответ был написан,
     # новый поиск его не исправит, а заход стоит ещё полторы минуты и второй генерации (замер 12.10.2026)
     if (
-        dialog
-        and generated is not None
+        generated is not None
         and generated.verified is not False
         and not expanded
         and _is_refusal(generated.text)

@@ -26,6 +26,7 @@ from app.research.planner import (
     fallback_plan,
     guess_kind,
     looks_complex,
+    looks_like_bare_topic,
     needs_plan,
     normalize_question,
     parse_plan,
@@ -93,6 +94,17 @@ def test_topic_questions_need_plan_even_without_markers() -> None:
     assert needs_plan("анатомия 12 черепных нервов")
     assert needs_plan("топография сердца")
     assert not needs_plan("что такое ацидоз")
+
+
+def test_bare_topic_means_full_topic() -> None:
+    # «Антикоагулянты» — не «дай определение», а «раскрой тему».
+    assert looks_like_bare_topic("Антикоагулянты")
+    assert looks_like_bare_topic("12 черепных нервов")
+    assert not looks_like_bare_topic("Что такое ацидоз?")
+    assert not looks_like_bare_topic("Сделай мнемонику на тему ЭКГ")
+    plan = fallback_plan("Антикоагулянты")
+    assert plan.deep is True
+    assert plan.kind == KIND_CONSPECT
 
 
 def test_topic_query_strips_form_request() -> None:

@@ -23,18 +23,22 @@ from constants import (
     SCOPE_TEXTBOOK,
     SOURCE_CLINREK,
     SOURCE_TEXTBOOK,
+    TIER_DEEP,
+    TIER_FAST,
+    TIER_LABELS,
     subject_label,
 )
 from db.crud import (
-    can_use_deep,
     get_or_create_user,
     get_textbook_subjects,
     remove_active_document,
     set_answer_scope,
+    set_answer_tier,
     set_user_selection,
     toggle_active_document,
     user_active_document_ids,
     user_scope,
+    user_tier,
 )
 from db.models import User
 from db.session import async_session
@@ -78,7 +82,7 @@ async def show_main(message: Message, user: User, title: str = "Главное �
     status, placeholder = _status(user)
     await message.answer(
         f"{title}\n{status}",
-        reply_markup=panel.main_keyboard(has_clinrek_access(user), placeholder, show_tier=can_use_deep(user), app_url=_app_url(user)),
+        reply_markup=panel.main_keyboard(has_clinrek_access(user), placeholder, show_tier=True, app_url=_app_url(user)),
     )
 
 
@@ -162,7 +166,7 @@ async def on_clinrek(message: Message, state: FSMContext) -> None:
     await state.clear()
     user = await _load_user(message.from_user)
     if not has_clinrek_access(user):
-        await message.answer(CLINREK_PREMIUM_TEXT, reply_markup=panel.main_keyboard(False, show_tier=can_use_deep(user), app_url=_app_url(user)))
+        await message.answer(CLINREK_PREMIUM_TEXT, reply_markup=panel.main_keyboard(False, show_tier=True, app_url=_app_url(user)))
         return
     await message.answer("Выбери категорию клинических рекомендаций:", reply_markup=panel.categories_keyboard())
 
@@ -172,7 +176,7 @@ async def on_pick_category(message: Message, state: FSMContext) -> None:
     await state.clear()
     user = await _load_user(message.from_user)
     if not has_clinrek_access(user):
-        await message.answer(CLINREK_PREMIUM_TEXT, reply_markup=panel.main_keyboard(False, show_tier=can_use_deep(user), app_url=_app_url(user)))
+        await message.answer(CLINREK_PREMIUM_TEXT, reply_markup=panel.main_keyboard(False, show_tier=True, app_url=_app_url(user)))
         return
     picked = panel.category_from_button(message.text)
     if picked is None:
@@ -192,7 +196,7 @@ async def on_symptom(message: Message, state: FSMContext) -> None:
     await state.clear()
     user = await _load_user(message.from_user)
     if not has_clinrek_access(user):
-        await message.answer(CLINREK_PREMIUM_TEXT, reply_markup=panel.main_keyboard(False, show_tier=can_use_deep(user), app_url=_app_url(user)))
+        await message.answer(CLINREK_PREMIUM_TEXT, reply_markup=panel.main_keyboard(False, show_tier=True, app_url=_app_url(user)))
         return
     async with async_session() as session:
         await set_user_selection(session, user.id, SOURCE_CLINREK, None, symptom_mode=True)
@@ -251,21 +255,21 @@ async def on_pick_scope(message: Message, state: FSMContext) -> None:
     await show_main(message, user, "✅ Режим изменён.")
 
 
-# --- Режим ответа (батч 31) ----------------------------------------------------------
+# --- Режим ответа (батч 31, возвращён 2026-12-11) ------------------------------------
+# Быстрый — конспекты/учебники по текущему пути; Думающий — только учебники,
+# глубже. Выбор хранится в users.answer_tier, доступен всем.
 
-# Выбирать глубину больше не нужно (решение владельца 22.11.2026): Ментор сам решает, сколько
-# искать и насколько подробно отвечать. Обработчик остался только для старых клавиатур, где
-# кнопка ещё висит в чате у людей, — отвечаем и возвращаем обычную панель. Если убрать его
-# совсем, нажатие ушло бы в Ментор как вопрос «⚙️ Режим ответа».
+
 @router.message(F.text == panel.BTN_TIER)
 async def on_tier(message: Message, state: FSMContext) -> None:
     await state.clear()
-    user = await _load_user(message.from_user)
-    await show_main(
-        message,
-        user,
-        "Режим ответа больше не выбирается: Ментор сам решает, насколько подробно отвечать.",
-    )
+    async with async_session() as session:
+        user = await get_or_create_user(session, message.from_user)
+        current = user_tier(user)
+        new = TIER_FAST if current == TIER_DEEP else TIER_DEEP
+        await set_answer_tier(session, user.id, new)
+        await session.commit()
+    await show_main(message, user, f"Режим ответа: {TIER_LABELS[new]}.")
 
 
 # --- Мои документы -------------------------------------------------------------------

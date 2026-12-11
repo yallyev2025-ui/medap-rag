@@ -211,11 +211,13 @@ def can_use_deep(user: User) -> bool:
 
 
 def user_tier(user: User) -> str:
-    """Действующий режим ответа: выбранный глубокий — только если на него есть право,
-    иначе быстрый (срок Premium закончился — режим тихо возвращается к быстрому)."""
-    # Режим один — «быстрый» на Luna (владелец 03.11.2026: Luna оставить). Полнота ответа задаётся правилом диалога
-    # (rag/generator.MODE_FULL_DIALOG), а не режимом: Luna исполняет его буквально.
-    return TIER_FAST
+    """Действующий режим ответа. По умолчанию — «Думающий» (только учебники)."""
+    # 2026-12-11: режим снова выбирает студент (Быстрый/Думающий). Старый
+    # флаг answer_tier уже есть в БД — используем его, без миграции.
+    tier = getattr(user, "answer_tier", None)
+    if tier in ANSWER_TIERS:
+        return tier
+    return TIER_DEEP
 
 
 async def set_answer_tier(session: AsyncSession, user_id: int, tier: str) -> None:

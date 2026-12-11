@@ -42,6 +42,7 @@ from db.crud import (
     log_query,
     reset_chat,
     user_scope,
+    user_tier,
 )
 from db.models import User
 from db.session import async_session
@@ -386,8 +387,8 @@ async def answer_question(message: Message, db_user: User, usage_ctx: dict, ques
                     symptom_mode=db_user.clinrek_symptom_mode,
                     scope=scope,
                     budget_ok=budget_ok,
-                    # Глубину Ментор выбирает сам (решение владельца 22.11.2026): переключателя
-                    # нет ни в панели, ни в чате, поэтому и `tier` не передаём.
+                    # Режим выбирает студент: Быстрый или Думающий (2026-12-11).
+                    tier=user_tier(db_user),
                 )
         finally:
             rotator.cancel()

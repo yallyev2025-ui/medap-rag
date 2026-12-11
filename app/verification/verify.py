@@ -45,25 +45,35 @@ VERIFY_USER_TEMPLATE = """КОНТЕКСТ:
 
 
 _ILLUSTRATION = re.compile(r"^\s*(?:\*\*|\*|_)*\s*💡")
+# Параграф, который явно начинает новый раздел или строку источников: на нём
+# заканчивается вырезаемый блок-иллюстрация.
+_SECTION_START = re.compile(r"^\s*(?:#{1,4}\s|\*\*[^*\n]{1,80}\*\*|📚|\[)")
+# Короткая самостоятельная фраза-факт после иллюстрации: её не вырезаем.
+_SHORT_FACT = re.compile(r"^\s*[А-ЯЁA-Z][^.!?]{0,110}[.!?]\s*$")
 
 
 def strip_illustrations(text: str) -> str:
     """Убирает из ответа блоки-иллюстрации (**💡 Пример**, **💡 Образ для запоминания** — модель обязана помечать
     придуманное): их нечем подтверждать по учебнику, а проверка принимала их за выдумку и браковала весь ответ
-    (замер 12.10.2026). Блок — абзац с пометкой; если абзац состоит из одной строки-заголовка, уходит и следующий."""
+    (замер 12.10.2026). Блок — от пометки 💡 до следующего раздела/источников; многоабзацная мнемоника
+    вырезается целиком, а не только первый абзац (2026-12-11)."""
     paragraphs = re.split(r"\n\s*\n", text)
     kept: list[str] = []
-    skip_next = False
+    skipping = False
     for paragraph in paragraphs:
-        if skip_next:
-            skip_next = False
+        stripped = paragraph.strip()
+        if not stripped:
             continue
         if _ILLUSTRATION.match(paragraph):
-            lines = [line for line in paragraph.strip().splitlines() if line.strip()]
-            # Только заголовок без текста («**💡 Пример** *(придуман, не из учебника)*»): сам образ в следующем абзаце.
-            # Строка, где после пометки идёт текст и точка, — целый блок, следующий абзац не трогаем
-            skip_next = len(lines) == 1 and lines[0].rstrip().endswith(("*", "_"))
+            skipping = True
             continue
+        if skipping:
+            # Новый раздел/источники или короткий самостоятельный факт —
+            # иллюстрация закончилась, дальше обычный текст.
+            if _SECTION_START.match(stripped) or _SHORT_FACT.match(stripped):
+                skipping = False
+            else:
+                continue
         kept.append(paragraph)
     return "\n\n".join(kept)
 

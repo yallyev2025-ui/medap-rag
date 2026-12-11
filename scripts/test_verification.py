@@ -138,6 +138,20 @@ def test_illustration_with_header_on_its_own_line_removes_next_paragraph() -> No
     assert "ключ" not in cleaned and "Суть." in cleaned and "Факт." in cleaned
 
 
+def test_multi_paragraph_illustration_is_removed_fully() -> None:
+    answer = (
+        "**Определение**\nКоротко.\n\n"
+        "**💡 Образ для запоминания** *(придуман, не из учебника)*\n\n"
+        "Представь, что антикоагулянты — это бригада, которая разбирает мост.\n\n"
+        "Гепарин держит молоток, а варфарин перекрывает поставку материала.\n\n"
+        "**Классификация**\n- Прямые\n- Непрямые"
+    )
+    cleaned = strip_illustrations(answer)
+    assert "бригада" not in cleaned
+    assert "молоток" not in cleaned
+    assert "**Классификация**" in cleaned and "Непрямые" in cleaned
+
+
 def test_answer_without_illustrations_is_untouched() -> None:
     answer = "Первый абзац.\n\nВторой абзац про 6–12 мес."
     assert strip_illustrations(answer) == answer

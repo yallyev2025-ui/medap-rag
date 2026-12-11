@@ -146,14 +146,13 @@ async def research_material(
         if plan.aspects:
             steps.append(f"Проверил полноту: покрыто {len(coverage.covered)} из {len(plan.aspects)}")
             coverage = await confirm_gaps(plan, coverage, relevant)
-        open_must = [g for g in coverage.gaps if g.aspect.weight >= 2]
         extra_limit = (
             settings.RESEARCH_EXTRA_QUERIES_LIST
             if _is_list(plan)
             else settings.RESEARCH_EXTRA_QUERIES
         )
         extra_queries = gap_queries(plan, coverage, limit=max(0, extra_limit))
-        if extra_queries and (open_must or not plan.aspects):
+        if extra_queries:
             more = await retrieve_multi(
                 question,
                 extra_queries,

@@ -97,3 +97,165 @@ def route(question: str, requested_workflow: str | None = None) -> RoutingDecisi
         needs_retrieval=True,
         reason="медицинский вопрос по материалам",
     )
+
+
+# --- Семантический диспетчер (2026-12-11) ------------------------------------
+# Регулярки выше остаются бесплатным быстрым путём и запасным вариантом, но
+# больше не решают всё: «давай газ», «хуйня, сделай другую», «я устал» и
+# «а механизм подробнее» понимает модель по истории разговора.
+
+INTENT_CHITCHAT = "chitchat"
+INTENT_TRANSFORM = "transform"
+INTENT_MEDICAL = "medical"
+INTENT_CLARIFY = "clarify"
+
+CLASSIFY_SYSTEM = """Ты — диспетчер ИИ-тьютора MedAP. Тебе дают последние реплики
+разговора и новое сообщение студента. Определи, что он хочет.
+
+Верни JSON:
+{"intent": "...", "search_query": "...", "answer_request": "...", "needs_search": true}
+
+intent:
+- "chitchat" — приветствие, благодарность, эмоции, болтовня, «давай газ»,
+  «я устал», «как дела», вопрос о тебе. Медицинский поиск не нужен.
+- "transform" — переработка предыдущего ответа: «проще», «короче», «подробнее»,
+  «таблицей», «другая мнемоника», «не нравится», «хуйня», «сделай нормальную»,
+  «перепиши», «а почему?» (если ответ выводится из предыдущего). Новые
+  медицинские факты не требуются.
+- "medical" — медицинский вопрос или тема, включая одно название темы
+  («Антикоагулянты», «12 черепных нервов»). Нужен поиск.
+- "clarify" — непонятно, что делать, и без уточнения нельзя ответить.
+
+search_query — для medical: самостоятельный поисковый запрос, понятный без
+истории. Раскрой отсылки: «а механизм подробнее» → «механизм действия
+антикоагулянтов». Для chitchat/transform — пустая строка.
+answer_request — что студент просит, одной фразой, понятной без истории.
+needs_search — true только для medical.
+
+Правила:
+- «Антикоагулянты», «12 черепных нервов», «Цикл Кребса» — medical, полное
+  раскрытие темы.
+- «Давай газ», «ну чё», «спасибо», «я устал» — chitchat.
+- Вопросы про учёбу, подготовку, мотивацию, усталость без медицинской темы —
+  тоже chitchat: это разговор, а не поиск в учебнике.
+- «Хуйня, сделай другую» после мнемоники — transform.
+- «А почему?» после объяснения — transform, если причина уже есть в предыдущем
+  ответе; иначе medical.
+- Если студент соглашается с последним предложением тьютора («да», «давай»,
+  «ну ищи», «ага», «давай уже») — transform, answer_request = что именно
+  предложено сделать.
+- Не придумывай медицинские факты. Ты только классифицируешь.
+
+Верни ТОЛЬКО JSON."""
+
+_CLASSIFY_SCHEMA = {"required": ["intent", "search_query", "answer_request", "needs_search"]}
+
+
+@dataclass(frozen=True)
+class AskPlan:
+    """Что делать с сообщением: ответить, переработать, искать или уточнить."""
+
+    intent: str
+    search_query: str
+    answer_request: str
+    needs_search: bool
+    reason: str
+    # "model" — решила модель, "fallback" — старый route(), "requested" — явный режим клиента.
+    source: str = "model"
+
+
+def _history_block(turns: list[tuple[str, str]] | None) -> str:
+    if not turns:
+        return ""
+    lines = []
+    for q, a in turns[-6:]:
+        lines.append(f"Студент: {q}")
+        lines.append(f"Тьютор: {a[:400]}")
+    return "Последние реплики:\n" + "\n".join(lines) + "\n\n"
+
+
+def _fallback_plan(question: str, requested_workflow: str | None) -> AskPlan:
+    decision = route(question, requested_workflow)
+    if decision.workflow is Workflow.SMALL_TALK:
+        return AskPlan(
+            intent=INTENT_CHITCHAT,
+            search_query="",
+            answer_request=question,
+            needs_search=False,
+            reason=decision.reason,
+            source="fallback",
+        )
+    return AskPlan(
+        intent=INTENT_MEDICAL,
+        search_query=question,
+        answer_request=question,
+        needs_search=True,
+        reason=decision.reason,
+        source="fallback",
+    )
+
+
+async def classify(
+    question: str,
+    turns: list[tuple[str, str]] | None = None,
+    requested_workflow: str | None = None,
+) -> AskPlan:
+    """Понимает произвольное сообщение по истории. Любой сбой — старый route()."""
+    if requested_workflow:
+        decision = route(question, requested_workflow)
+        return AskPlan(
+            intent=INTENT_MEDICAL if decision.needs_retrieval else INTENT_CHITCHAT,
+            search_query=question,
+            answer_request=question,
+            needs_search=decision.needs_retrieval,
+            reason="явно запрошен клиентом",
+            source="requested",
+        )
+
+    # Дешёвый путь: точное приветствие/благодарность не стоит вызова модели.
+    if _SMALL_TALK.match(question):
+        return AskPlan(
+            intent=INTENT_CHITCHAT,
+            search_query="",
+            answer_request=question,
+            needs_search=False,
+            reason="бытовое сообщение (быстрый путь)",
+            source="fallback",
+        )
+
+    from app.llm import provider as llm
+
+    try:
+        result = await llm.complete(
+            Task.INTENT_ROUTER,
+            [
+                {"role": "system", "content": CLASSIFY_SYSTEM},
+                {"role": "user", "content": f"{_history_block(turns)}Новое сообщение: {question}"},
+            ],
+            temperature=0.0,
+            max_output_tokens=400,
+            json_schema=_CLASSIFY_SCHEMA,
+        )
+    except Exception:
+        # Диспетчер не должен ронять ответ студенту: любой сбой — старый route().
+        return _fallback_plan(question, requested_workflow)
+
+    data = result.data or {}
+    intent = str(data.get("intent") or "").strip().lower()
+    if intent not in (INTENT_CHITCHAT, INTENT_TRANSFORM, INTENT_MEDICAL, INTENT_CLARIFY):
+        return _fallback_plan(question, requested_workflow)
+
+    search_query = " ".join(str(data.get("search_query") or "").split())
+    answer_request = " ".join(str(data.get("answer_request") or "").split()) or question
+    needs_search = bool(data.get("needs_search")) and intent == INTENT_MEDICAL
+    if intent == INTENT_MEDICAL and not search_query:
+        search_query = question
+
+    return AskPlan(
+        intent=intent,
+        search_query=search_query,
+        answer_request=answer_request,
+        needs_search=needs_search,
+        reason="семантический диспетчер",
+        source="model",
+    )

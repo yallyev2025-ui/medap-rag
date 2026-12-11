@@ -18,7 +18,7 @@
 """
 
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 from app.research.text import meaningful_words
 from app.workflows.expand import query_variants, topic_query
@@ -192,6 +192,23 @@ def guess_kind(question: str) -> str:
     return KIND_SIMPLE
 
 
+def looks_like_bare_topic(question: str) -> bool:
+    """Сообщение — только название темы («Антикоагулянты», «12 черепных нервов»).
+
+    Студент не обязан знать, из каких разделов состоит тема. Такое сообщение
+    по умолчанию означает «раскрой тему полно», а не «дай одно определение».
+    """
+    text = " ".join((question or "").split())
+    if not text or len(text) > 80 or re.search(r"[?!]", text):
+        return False
+    if re.match(r"^\s*(что\s+такое|кто\s+такой|что\s+значит|определение)\b", text, re.IGNORECASE):
+        return False
+    if re.search(r"\b(сделай|придумай|объясни|расскажи|перепиши|сократи|сравни)\b", text, re.IGNORECASE):
+        return False
+    words = meaningful_words(text)
+    return 1 <= len(words) <= 4
+
+
 def fallback_plan(question: str) -> ResearchPlan:
     """План без модели: части вопроса как пункты, `query_variants` как запросы.
 
@@ -203,13 +220,15 @@ def fallback_plan(question: str) -> ResearchPlan:
     aspects = tuple(Aspect(title=p, weight=2 if i == 0 else 1, from_requirement=True) for i, p in enumerate(parts[:_MAX_ASPECTS_LIST]))
     clean_topic = topic_query(question)
     queries = tuple(query_variants(clean_topic)[:_MAX_QUERIES])
-    deep = needs_plan(question)
+    deep = needs_plan(question) or looks_like_bare_topic(question)
     # Планировщик недоступен, но вопрос явно перечислимый/темовой: даже с
     # запасным планом нельзя возвращаться к десяти фрагментам. Ярлык list
     # включает расширенную выдачу; пункты при этом могут быть неполными —
     # это честный запасной путь, а не обещание полноты.
     if deep and (_NUMBER.search(question) or _TOPIC_SHAPE.search(question)):
         kind = KIND_LIST
+    if looks_like_bare_topic(question) and kind in (KIND_SIMPLE, KIND_EXPLAIN):
+        kind = KIND_CONSPECT
     goal = clean_topic or question.strip()
     return ResearchPlan(
         kind=kind,
@@ -261,6 +280,10 @@ PLAN_SYSTEM = """Ты — медицинский методист, которы�
   «нарисуй схему», «реши тест»), ищи по ТЕМЕ, а не по слову «мнемоника»,
   «история» или «схема»: в учебнике этих слов нет. Тема — то, о чём просят
   мнемонику или схему.
+- Если сообщение — ТОЛЬКО название темы без вопроса («Антикоагулянты»,
+  «12 черепных нервов», «Цикл Кребса»), это запрос на полный образовательный
+  разбор: kind=list или conspect, 8–16 пунктов по структуре этой дисциплины,
+  6–8 поисковых фраз. Не ограничивайся определением.
 - Ничего не придумывай о медицине: ты не отвечаешь, ты только планируешь поиск.
 
 Верни JSON: {"kind": "...", "goal": "...", "must": ["..."], "nice": ["..."], "queries": ["..."]}
@@ -327,7 +350,8 @@ async def plan_research(question: str, turns: list[tuple[str, str]] | None = Non
 
     `turns` — прошлые обмены: «а добавь лечение» без истории не понять.
     """
-    if not needs_plan(question):
+    bare = looks_like_bare_topic(question)
+    if not needs_plan(question) and not bare:
         spoken = " ".join((question or "").split())
         return ResearchPlan(
             kind=guess_kind(question),
@@ -364,7 +388,10 @@ async def plan_research(question: str, turns: list[tuple[str, str]] | None = Non
         return fallback_plan(question)
 
     parsed = parse_plan(result.data or {}, question)
-    return parsed or fallback_plan(question)
+    plan = parsed or fallback_plan(question)
+    if bare and plan.kind in (KIND_SIMPLE, KIND_EXPLAIN):
+        plan = replace(plan, kind=KIND_CONSPECT, deep=True)
+    return plan
 
 def normalize_question(question: str) -> str:
     """Ключ кеша планов: регистр, лишние пробелы и знаки на конце не создают новый план."""

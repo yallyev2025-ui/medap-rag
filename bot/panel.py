@@ -126,8 +126,10 @@ def main_keyboard(show_clinrek: bool, placeholder: str = "Задай вопро�
     if show_clinrek:
         second.insert(0, KeyboardButton(text=BTN_CLINREK))
     rows.append(second)
-    # Режим ответа — только тем, у кого есть «Глубокий» (Premium/админ): остальным выбирать не из чего.
-    # Режима ответа больше нет (один режим, Luna). Одна кнопка мини-приложения MedAP (звонок, экзамен/зачёт, к паре) и текстовый «Экзамен»
+    # Режим ответа — Быстрый/Думающий (2026-12-11): переключатель доступен всем,
+    # стоимость ограничивает месячный лимит.
+    if show_tier:
+        rows.append([KeyboardButton(text=BTN_TIER)])
     first = [KeyboardButton(text=BTN_EXAM)]
     if app_url:
         first.insert(0, KeyboardButton(text="📱 MedAP", web_app=WebAppInfo(url=app_url)))
