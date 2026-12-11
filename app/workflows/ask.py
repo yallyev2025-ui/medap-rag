@@ -413,6 +413,7 @@ async def _ask(
             needs_search=plan.needs_search,
             source=plan.source,
             search_query=plan.search_query,
+            tier=tier,
         )
 
     if plan.intent == INTENT_CHITCHAT:
