@@ -49,7 +49,7 @@ _ILLUSTRATION = re.compile(r"^\s*(?:\*\*|\*|_)*\s*💡")
 # заканчивается вырезаемый блок-иллюстрация.
 _SECTION_START = re.compile(r"^\s*(?:#{1,4}\s|\*\*[^*\n]{1,80}\*\*|📚|\[)")
 # Короткая самостоятельная фраза-факт после иллюстрации: её не вырезаем.
-_SHORT_FACT = re.compile(r"^\s*[А-ЯЁA-Z][^.!?]{0,110}[.!?]\s*$")
+_SHORT_FACT = re.compile(r"^\s*[А-ЯЁA-Z][^,.!?;:]{0,40}[.!?]\s*$")
 
 
 def strip_illustrations(text: str) -> str:
