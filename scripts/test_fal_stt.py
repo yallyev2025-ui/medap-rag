@@ -29,8 +29,11 @@ def ok(cond: bool, what: str) -> None:
 
 
 class FakeFal(FalStt):
-    def __init__(self, answers: list[str] | None = None, upload_error: Exception | None = None) -> None:
-        super().__init__("test-key")
+    def __init__(self, answers: list[str] | None = None, upload_error: Exception | None = None, model: str | None = None) -> None:
+        if model:
+            super().__init__("test-key", model=model)
+        else:
+            super().__init__("test-key")
         self.answers = answers if answers is not None else ["  Какие стадии воспаления?  "]
         self.upload_error = upload_error
         self.payloads: list[dict] = []
@@ -44,7 +47,7 @@ class FakeFal(FalStt):
         self.uploaded = wav
         return "https://cdn.fal.test/call.wav"
 
-    async def _request(self, payload: dict, *, timeout: float | None = None) -> str:
+    async def _request(self, model: str, payload: dict, *, timeout: float | None = None) -> str:
         self.payloads.append(payload)
         return self.answers[min(len(self.payloads) - 1, len(self.answers) - 1)]
 
@@ -52,7 +55,7 @@ class FakeFal(FalStt):
 async def main() -> None:
     pcm = b"\x00\x10" * 16000  # 1 секунда PCM16 16 кГц с сигналом
 
-    stt = FakeFal()
+    stt = FakeFal(model="fal-ai/whisper")
     result = await stt.transcribe(pcm, 16000, hint="медицинские термины")
     ok(result.text == "Какие стадии воспаления?", "текст очищен от пробелов")
     ok(result.provider == "fal", "провайдер fal")
@@ -60,8 +63,14 @@ async def main() -> None:
     first = stt.payloads[0]
     ok(str(first["audio_url"]) == "https://cdn.fal.test/call.wav", "в запрос ушла ссылка на файл")
     ok(first["task"] == "transcribe" and first["language"] == "ru", "задача и язык")
-    ok(first["chunk_level"] == "none", "первый набор — без тайм-кодов")
+    ok(first["chunk_level"] == "none", "у whisper без тайм-кодов")
     ok(first["prompt"] == "медицинские термины", "подсказка терминов передана")
+
+    # Основная модель — wizper: свой набор полей, без prompt.
+    wiz = FakeFal()
+    await wiz.transcribe(pcm, 16000, hint="медицинские термины")
+    ok(wiz.last_model == "fal-ai/wizper", "по умолчанию wizper")
+    ok(wiz.payloads[0]["chunk_level"] == "segment" and "prompt" not in wiz.payloads[0], "у wizper свои поля и нет prompt")
 
     # Пустой ответ файлового маршрута — пробуем data-URL, а не отдаём пусто.
     retry = FakeFal(["", "  Воспаление  "])
@@ -125,7 +134,7 @@ async def main() -> None:
     sys.modules["httpx"] = fake_httpx
     real = FalStt("key", "https://fal.run", "fal-ai/whisper", 12.0)
     try:
-        got = await real._request({"audio_url": "x"}, timeout=5.0)
+        got = await real._request("fal-ai/whisper", {"audio_url": "x"}, timeout=5.0)
     finally:
         if had_httpx is None:
             sys.modules.pop("httpx", None)
@@ -152,7 +161,7 @@ async def main() -> None:
     fake_httpx.AsyncClient = DeniedClient  # type: ignore[attr-defined]
     sys.modules["httpx"] = fake_httpx
     try:
-        await real._request({"audio_url": "x"})
+        await real._request("fal-ai/whisper", {"audio_url": "x"})
     except FalAccessError:
         ok(True, "настоящий _request: 401 — понятная ошибка ключа")
     else:
@@ -170,7 +179,7 @@ async def main() -> None:
     ok(len(whole.payloads) == 1, "25 секунд — один запрос, без нарезки на окна")
 
     class Broken(FakeFal):
-        async def _request(self, payload: dict, *, timeout: float | None = None) -> str:
+        async def _request(self, model: str, payload: dict, *, timeout: float | None = None) -> str:
             raise RuntimeError("сеть недоступна")
 
     try:
@@ -181,7 +190,7 @@ async def main() -> None:
         ok(False, "сбой всех маршрутов должен быть SttError")
 
     class Denied(FakeFal):
-        async def _request(self, payload: dict, *, timeout: float | None = None) -> str:
+        async def _request(self, model: str, payload: dict, *, timeout: float | None = None) -> str:
             raise FalAccessError("Fal 401: ключ не принят")
 
     try:
@@ -193,7 +202,8 @@ async def main() -> None:
 
     wrapper = FallbackStt(FalStt("test-key"))
     ok(wrapper.name == "fal" and wrapper.enabled, "цепочка из одного Fal")
-    ok(wrapper.status()["chain"] == ["fal"], "status для /ready")
+    chain = wrapper.status()["chain"]
+    ok("fal-ai/wizper" in chain and "fal-ai/whisper" in chain, "status для /ready: основная и запасная модели")
     ok(not FallbackStt(FalStt("")).enabled, "без ключа распознавание выключено")
 
     try:

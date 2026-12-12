@@ -64,6 +64,7 @@ async def run() -> None:
             "status": "ok" if text else "empty",
             "at": int(time.time()),
             "ms": took,
+            "model": info.get("model"),
             "route": info.get("route"),
             "route_ms": info.get("route_ms"),
             "expected": EXPECTED,

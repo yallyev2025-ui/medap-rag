@@ -18,8 +18,10 @@ Fal и data-URL и возвращает пусто только если Fal р�
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import logging
+import threading
 import time
 
 from app.voice import audio_store
@@ -28,7 +30,7 @@ from app.voice.stt import SttError, SttResult, clean_text, wav_bytes
 
 logger = logging.getLogger(__name__)
 
-FAL_WHISPER = "fal-ai/whisper"
+DEFAULT_STT_MODEL = vc.FAL_STT_MODEL
 # Загрузка файлов — как в официальном fal_client: сначала v3 CDN (основной
 # путь), затем gcs-хранилище. Оба адреса на rest.fal.ai отвечают, проверено.
 FAL_REST = "https://rest.fal.ai"
@@ -53,25 +55,37 @@ class FalStt:
 
     name = "fal"
 
-    def __init__(self, api_key: str, base_url: str = "https://fal.run", model: str = FAL_WHISPER, timeout: float = 20.0) -> None:
+    def __init__(self, api_key: str, base_url: str = "https://fal.run", model: str = DEFAULT_STT_MODEL, timeout: float = 20.0) -> None:
         self.api_key = api_key
         self.base_url = base_url.rstrip("/")
         self.model = model
+        self.fallback_model = vc.FAL_STT_FALLBACK_MODEL
         self.timeout = timeout
         self.last_error = ""
+        self.last_model = ""
         self.last_route = ""
         self.last_route_ms = 0
+        # Последние попытки по маршрутам и моделям: /ready показывает, где
+        # именно ушло время. Без аудио и текста — только маршрут, мс и ошибка.
+        self.route_trace: list[dict[str, object]] = []
 
     @property
     def enabled(self) -> bool:
         return bool(self.api_key)
 
     def status(self) -> dict[str, object]:
-        result: dict[str, object] = {"provider": "fal" if self.enabled else "off", "enabled": self.enabled, "chain": ["fal"] if self.enabled else []}
+        result: dict[str, object] = {
+            "provider": "fal" if self.enabled else "off",
+            "enabled": self.enabled,
+            "chain": [self.model] + ([self.fallback_model] if self.fallback_model else []),
+            "model": self.last_model or self.model,
+        }
         if self.last_route:
             # Какой маршрут сработал и сколько занял: видно в /ready.
             result["route"] = self.last_route
             result["route_ms"] = self.last_route_ms
+        if self.route_trace:
+            result["route_trace"] = self.route_trace[-8:]
         if self.last_error:
             # Причина видна в /ready без доступа к логам (без ключей).
             result["error"] = self.last_error[:400]
@@ -91,16 +105,77 @@ class FalStt:
         seconds = len(pcm) / 2 / sample_rate if sample_rate else 0.0
         if seconds <= 0:
             return SttResult("", "fal", 0.0, 0.0, 0.0)
-        text = await self._transcribe_audio(pcm, sample_rate, hint, language)
-        if text:
-            self.last_error = ""
-            logger.info("Fal STT: %.1f с речи, символов %d", seconds, len(text))
-            return self._result(text, seconds)
+        models = [self.model]
+        if self.fallback_model and self.fallback_model != self.model:
+            models.append(self.fallback_model)
+        hard: SttError | None = None
+        deadline = time.monotonic() + vc.FAL_STT_BUDGET
+        for model in models:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0.5:
+                hard = hard or SttError("Fal не ответил за отведённое время")
+                break
+            attempt_started = time.monotonic()
+            try:
+                text = await asyncio.wait_for(self._transcribe_audio(model, pcm, sample_rate, hint, language), timeout=remaining)
+            except asyncio.TimeoutError:
+                hard = SttError("Fal не ответил за отведённое время")
+                self.last_error = str(hard)
+                self._trace(model, "budget", attempt_started, False, str(hard))
+                break
+            except FalAccessError:
+                raise
+            except SttError as exc:
+                # «Fal недоступен» — сеть/адрес, а не «не расслышал». Запасная
+                # модель может помочь только если проблема в самой модели.
+                if str(exc).startswith("Fal недоступен"):
+                    hard = exc
+                logger.warning("Fal STT %s не удался: %s", model, exc)
+                continue
+            except Exception as exc:
+                logger.warning("Fal STT %s не удался: %s", model, exc)
+                continue
+            if text:
+                self.last_model = model
+                self.last_error = ""
+                logger.info("Fal STT %s: %.1f с речи, символов %d", model, seconds, len(text))
+                return self._result(text, seconds)
+        if hard is not None:
+            raise hard
         self.last_error = self.last_error or "пустой текст после всех попыток"
-        logger.warning("Fal STT: все маршруты вернули пустой текст (речь %.1f с)", seconds)
+        logger.warning("Fal STT: все модели вернули пустой текст (речь %.1f с)", seconds)
         return SttResult("", "fal", seconds, max(0.0, seconds), 0.0)
 
-    async def _transcribe_audio(self, pcm: bytes, sample_rate: int, hint: str, language: str) -> str:
+    @staticmethod
+    def _payload(model: str, language: str, hint: str) -> dict[str, object]:
+        """Поля запроса под модель: у wizper нет prompt и свой chunk_level."""
+        if model.startswith("fal-ai/wizper"):
+            return {
+                "task": "transcribe",
+                "language": language,
+                "chunk_level": "segment",
+                "max_segment_len": 29,
+                "merge_chunks": True,
+            }
+        base: dict[str, object] = {"task": "transcribe", "language": language, "batch_size": 64, "chunk_level": "none"}
+        if hint:
+            base["prompt"] = hint[:400]
+        return base
+
+    def _trace(self, model: str, route: str, started: float, ok: bool, error: str = "") -> None:
+        self.route_trace.append(
+            {
+                "model": model,
+                "route": route,
+                "ok": ok,
+                "ms": round((time.monotonic() - started) * 1000),
+                "error": error[:200] if error else None,
+            }
+        )
+        if len(self.route_trace) > 12:
+            del self.route_trace[:-12]
+
+    async def _transcribe_audio(self, model: str, pcm: bytes, sample_rate: int, hint: str, language: str) -> str:
         """Одна реплика целиком: перебираем маршруты, пока Fal не вернёт текст.
 
         Быстрый путь — свой публичный адрес: Fal забирает файл сам, без
@@ -109,9 +184,7 @@ class FalStt:
         на загрузку, когда быстрый маршрут работает.
         """
         wav = wav_bytes(pcm, sample_rate)
-        base: dict[str, object] = {"task": "transcribe", "language": language, "batch_size": 64, "chunk_level": "none"}
-        if hint:
-            base["prompt"] = hint[:400]
+        base = self._payload(model, language, hint)
         errors: list[str] = []
         # Отличаем «Fal ответил, но текста нет» от «ни один маршрут не дошёл
         # до Fal». Второе — сбой связи или кода, и человек должен увидеть
@@ -119,14 +192,16 @@ class FalStt:
         answered = False
 
         if _public_base:
+            started = time.monotonic()
             try:
                 key = audio_store.put(wav)
-                started = time.monotonic()
                 text = await self._request(
+                    model,
                     {**base, "audio_url": f"{_public_base}/voice/audio/{key}.wav"},
                     timeout=min(vc.FAL_STT_FAST_TIMEOUT, self.timeout),
                 )
                 answered = True
+                self._trace(model, "public", started, bool(text.strip()))
                 if text.strip():
                     self.last_route = "public"
                     self.last_route_ms = round((time.monotonic() - started) * 1000)
@@ -135,14 +210,16 @@ class FalStt:
             except FalAccessError:
                 raise
             except Exception as exc:
+                self._trace(model, "public", started, False, str(exc))
                 errors.append(f"свой адрес: {exc}")
                 logger.warning("Fal STT: свой адрес не сработал: %s", exc)
 
+        started = time.monotonic()
         try:
-            started = time.monotonic()
             url = await self._upload_storage(wav)
-            text = await self._request({**base, "audio_url": url})
+            text = await self._request(model, {**base, "audio_url": url})
             answered = True
+            self._trace(model, "storage", started, bool(text.strip()))
             if text.strip():
                 self.last_route = "storage"
                 self.last_route_ms = round((time.monotonic() - started) * 1000)
@@ -151,16 +228,18 @@ class FalStt:
         except FalAccessError:
             raise
         except Exception as exc:
+            self._trace(model, "storage", started, False, str(exc))
             errors.append(f"хранилище Fal: {exc}")
             logger.warning("Fal STT: хранилище Fal не сработало: %s", exc)
 
         # Запасной путь: data-URL. Для длинного куска он тяжёлый, поэтому
         # пробуем только когда остальные маршруты уже отказали.
+        started = time.monotonic()
         try:
-            started = time.monotonic()
             data_url = "data:audio/wav;base64," + base64.b64encode(wav).decode("ascii")
-            text = await self._request({**base, "audio_url": data_url})
+            text = await self._request(model, {**base, "audio_url": data_url})
             answered = True
+            self._trace(model, "data", started, bool(text.strip()))
             if text.strip():
                 self.last_route = "data"
                 self.last_route_ms = round((time.monotonic() - started) * 1000)
@@ -169,6 +248,7 @@ class FalStt:
         except FalAccessError:
             raise
         except Exception as exc:
+            self._trace(model, "data", started, False, str(exc))
             errors.append(f"data-url: {exc}")
 
         detail = "; ".join(errors)
@@ -178,14 +258,14 @@ class FalStt:
         self.last_error = (f"пустой текст после всех попыток: {detail}" if detail else "пустой текст после всех попыток")[-400:]
         return ""
 
-    async def _request(self, payload: dict[str, object], *, timeout: float | None = None) -> str:
-        """Один вызов Fal Whisper: ключ, таймаут и честная причина отказа."""
+    async def _request(self, model: str, payload: dict[str, object], *, timeout: float | None = None) -> str:
+        """Один вызов модели Fal: ключ, таймаут и честная причина отказа."""
         import httpx
 
         headers = {"Authorization": f"Key {self.api_key}", "Content-Type": "application/json"}
         started = time.monotonic()
         async with httpx.AsyncClient(timeout=timeout or self.timeout) as client:
-            response = await client.post(f"{self.base_url}/{self.model}", headers=headers, json=payload)
+            response = await client.post(f"{self.base_url}/{model}", headers=headers, json=payload)
         if response.status_code in (401, 403):
             self.last_error = f"Fal {response.status_code}: ключ не принят"
             raise FalAccessError(self.last_error)
@@ -314,8 +394,11 @@ class FallbackStt:
             sub = getattr(self.providers[0], "status", None)
             if callable(sub):
                 info = sub()
-                if info.get("error"):
-                    result["error"] = info["error"]
+                # Не теряем диагностику провайдера: модель, маршрут, время,
+                # последние попытки и причину отказа.
+                for key, value in info.items():
+                    if key not in {"provider", "enabled"}:
+                        result[key] = value
         return result
 
     async def transcribe(self, pcm: bytes, sample_rate: int = 16000, hint: str = "", *, tail: bool = False, language: str = "ru") -> SttResult:
@@ -330,19 +413,24 @@ class FallbackStt:
 
 
 _stt_singleton: FallbackStt | None = None
+_stt_lock = threading.Lock()
 
 
 def make_stt() -> FallbackStt:
     """Распознавание — только Fal на ключе картинок (решение владельца 09.12.2026).
 
     Экземпляр один на процесс, чтобы состояние (например, отметка «ключ не
-    принят») переживало новые звонки.
+    принят» и трассировка маршрутов) переживало новые звонки. Замок нужен:
+    самопроверка при старте и первый звонок могут создать клиент одновременно.
     """
     global _stt_singleton
     if _stt_singleton is not None:
         return _stt_singleton
-    from config import settings
+    with _stt_lock:
+        if _stt_singleton is not None:
+            return _stt_singleton
+        from config import settings
 
-    fal = FalStt(settings.IMAGE_API_KEY, vc.FAL_BASE_URL, vc.FAL_STT_MODEL, vc.FAL_STT_TIMEOUT) if settings.IMAGE_API_KEY else FalStt("")
-    _stt_singleton = FallbackStt(fal)
-    return _stt_singleton
+        fal = FalStt(settings.IMAGE_API_KEY, vc.FAL_BASE_URL, vc.FAL_STT_MODEL, vc.FAL_STT_TIMEOUT) if settings.IMAGE_API_KEY else FalStt("")
+        _stt_singleton = FallbackStt(fal)
+        return _stt_singleton
