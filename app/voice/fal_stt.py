@@ -97,9 +97,9 @@ class FalStt:
     async def _transcribe_audio(self, pcm: bytes, sample_rate: int, hint: str, language: str) -> str:
         """Одна реплика целиком: перебираем маршруты, пока Fal не вернёт текст.
 
-        Свой адрес больше не считается рабочим «по умолчанию»: если Fal по нему
-        ничего не забрал, пробуем его хранилище и только потом data-URL. Иначе
-        одна неверная ссылка навсегда закрывала остальные способы.
+        Основной путь — официальный: файл в хранилище Fal, затем обычная
+        ссылка. Свой публичный адрес идёт вторым: если прокси не отдаёт файл,
+        Fal не должен ждать его 15 секунд впереди рабочего маршрута.
         """
         wav = wav_bytes(pcm, sample_rate)
         base: dict[str, object] = {"task": "transcribe", "language": language, "batch_size": 64, "chunk_level": "none"}
@@ -110,6 +110,19 @@ class FalStt:
         # до Fal». Второе — сбой связи или кода, и человек должен увидеть
         # честное «распознавание недоступно», а не «говорите ближе».
         answered = False
+
+        try:
+            url = await self._upload_storage(wav)
+            text = await self._request({**base, "audio_url": url})
+            answered = True
+            if text.strip():
+                return text
+            errors.append("хранилище Fal: пустой ответ")
+        except FalAccessError:
+            raise
+        except Exception as exc:
+            errors.append(f"хранилище Fal: {exc}")
+            logger.warning("Fal STT: хранилище Fal не сработало: %s", exc)
 
         if _public_base:
             try:
@@ -126,19 +139,6 @@ class FalStt:
             except Exception as exc:
                 errors.append(f"свой адрес: {exc}")
                 logger.warning("Fal STT: свой адрес не сработал: %s", exc)
-
-        try:
-            url = await self._upload_storage(wav)
-            text = await self._request({**base, "audio_url": url})
-            answered = True
-            if text.strip():
-                return text
-            errors.append("хранилище Fal: пустой ответ")
-        except FalAccessError:
-            raise
-        except Exception as exc:
-            errors.append(f"хранилище Fal: {exc}")
-            logger.warning("Fal STT: хранилище Fal не сработало: %s", exc)
 
         # Запасной путь: data-URL. Для длинного куска он тяжёлый, поэтому
         # пробуем только когда остальные маршруты уже отказали.
