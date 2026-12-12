@@ -48,12 +48,11 @@ UNLIMITED_TEXT = "У тебя безлимитный доступ ✅"
 
 LOGIN_TEXT = (
     "Нажмите кнопку ниже — сайт откроется уже с вашим входом. "
-    "Ссылка действует 2 часа. Если Telegram ещё не привязан к аккаунту на сайте, "
-    "сначала войдите по почте и привяжите его в Профиле."
+    "Если аккаунта ещё нет, он создастся сам. Ссылка действует 2 часа."
 )
 
 
-async def _send_site_login(message: Message) -> None:
+async def _send_site_login(message: Message, to: str = "learn") -> None:
     """Вход на сайт из Telegram: подписанная ссылка, как у «Звонка»."""
     from app.voice.call_link import enter_url, sign_call_token
 
@@ -64,7 +63,7 @@ async def _send_site_login(message: Message) -> None:
         return
 
     token = sign_call_token(settings.SERVICE_TOKEN, message.from_user.id, None)
-    url = enter_url(settings.SLIDES_SITE_URL, token, "learn")
+    url = enter_url(settings.SLIDES_SITE_URL, token, to)
     await message.answer(
         LOGIN_TEXT,
         reply_markup=InlineKeyboardMarkup(
@@ -85,8 +84,11 @@ async def cmd_start(message: Message) -> None:
 
     text = (message.text or "").strip()
     payload = text.split(maxsplit=1)[1].strip() if " " in text else ""
-    if payload == "login":
-        await _send_site_login(message)
+    if payload in {"login", "login_mentor", "login_exam"}:
+        # Окно регистрации на сайте передаёт, куда вернуть: в чат Ментора
+        # с готовым ответом или в экзамен. Без цели — прежний путь в учёбу.
+        target = {"login_mentor": "mentor", "login_exam": "exams"}.get(payload, "learn")
+        await _send_site_login(message, target)
         return
 
     await send_main_menu(message)

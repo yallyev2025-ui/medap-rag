@@ -62,8 +62,8 @@ def verify_call_token(secret: str, token: str | None, now: float | None = None) 
 
 
 def enter_url(base_url: str, token: str, to: str) -> str:
-    """Вход в учёбу на сайте из мини-приложения: `to` — prepare («Подготовиться к паре»), exams («Экзамен») или learn"""
-    target = to if to in ("prepare", "exams", "learn") else "exams"
+    """Вход в учёбу на сайте: `to` — prepare, exams, learn или mentor (возврат в чат с ответом)"""
+    target = to if to in ("prepare", "exams", "learn", "mentor") else "exams"
     return f"{base_url.rstrip('/')}/api/tg/enter?t={token}&to={target}"
 
 

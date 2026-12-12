@@ -29,6 +29,7 @@ check(data == {"tg": "12345", "subject": "Патологическая физи�
 check(sign_call_token("секрет", 1, None, now=0.0).split(".")[0] != body, "разные пользователи — разные ссылки")
 check(call_url("https://site.ru/", tok) == f"https://site.ru/call?t={tok}", "адрес без двойного слэша")
 check(enter_url("https://site.ru/", "T", "prepare") == "https://site.ru/api/tg/enter?t=T&to=prepare", "вход в «Подготовиться к паре»")
+check(enter_url("https://site.ru", "T", "mentor") == "https://site.ru/api/tg/enter?t=T&to=mentor", "возврат в чат Ментора с готовым ответом")
 check(enter_url("https://site.ru", "T", "evil") == "https://site.ru/api/tg/enter?t=T&to=exams", "чужое назначение заменяется на экзамен")
 check(call_url("https://site.ru", "T", "exam") == "https://site.ru/call?t=T&mode=exam", "режим устного экзамена")
 print(f"OK: {checks} проверок")
