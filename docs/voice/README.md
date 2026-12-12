@@ -1,9 +1,8 @@
 # Голосовой режим v2
 
 Непрерывный голосовой разговор вместо записи кусками: PCM-поток, серверный VAD,
-Groq STT, локальный Silero TTS, эмоции и персонажи. Старый HTTP-путь
-(`MediaRecorder` → `/api/call/hear` → `/api/call/turn`) остаётся рабочим и является
-откатом.
+Fal STT, Inworld TTS (запасной Silero), эмоции и персонажи. Старого HTTP-пути
+(`MediaRecorder` → `/api/call/hear`) больше нет: отката на другой звонок нет.
 
 ## Схема
 
@@ -11,13 +10,13 @@ Groq STT, локальный Silero TTS, эмоции и персонажи. С�
 Браузер (AudioWorklet, PCM16 16 кГц)
   → WS wss://<rag>/voice/ws?t=<токен>&mode=&persona=
       ├─ Silero VAD → границы реплики, pre/post-roll
-      ├─ распознавание: Fal whisper (IMAGE_API_KEY) или Groq, без OpenAI
+      ├─ распознавание: Fal whisper (IMAGE_API_KEY), без OpenAI
       └─ POST <site>/api/call/turn  (tts=off)
             └─ существующая логика диалога/экзамена/оценки (Next)
       ← NDJSON: say / heard / exam / done
       ├─ эмоции [[e:…]] → событие emotion
-      ├─ Silero TTS (24 кГц, кэш, кроссфейд) → binary audio
-      └─ сбой Silero → ответ остаётся текстом (без платного отката)
+      ├─ Inworld TTS через Fal, запасной Silero (кэш, кроссфейд) → binary audio
+      └─ сбой озвучки → ответ остаётся текстом (без платного отката)
   ← Web Audio планировщик (turnId, отмена, без щелей)
 ```
 
@@ -33,10 +32,10 @@ Groq STT, локальный Silero TTS, эмоции и персонажи. С�
 | 2. Silero TTS | `app/voice/tts.py`: ленивая загрузка, пул, кэш LRU, ресемплинг, кроссфейд; платного отката нет |
 | 3. Эмоции/персонажи | `app/voice/emotions.py`, `apps/web/src/lib/call/personas.ts`, конверт в `real.ts` (только WS-путь) |
 | 3b. Контекст | `apps/web/src/lib/call/context.ts`: конспект темы/билета при старте, поиск только как запасной |
-| 7–8. Экзамен и Telegram | пауза 4 с, реплика до 10 минут; бот — Groq STT + Silero OGG/Opus |
+| 7–8. Экзамен и Telegram | пауза 3 с, реплика до 10 минут; бот — Fal STT + Silero OGG/Opus |
 | 9–10. Замеры и выкатка | `scripts/voice_load.py`, `load-report.md`, `runbook.md` |
 
-Бот (`bot/voice_reply.py`) использует тот же движок: Groq STT и Silero TTS
+Бот (`bot/voice_reply.py`) использует тот же движок: Fal STT и Silero TTS
 (OGG/Opus через `ffmpeg`). OpenAI в голосе больше не используется — решение
 владельца 07.12.2026.
 
@@ -46,15 +45,15 @@ Groq STT, локальный Silero TTS, эмоции и персонажи. С�
 
 1. На `medap-rag`:
    - `VOICE_V2=1` (по умолчанию уже 1; `0` — откат)
-   - `IMAGE_API_KEY` (Fal, тот же ключ, что у картинок) **или** `GROQ_API_KEY`
+   - `IMAGE_API_KEY` (Fal, тот же ключ, что у картинок)
    - `SLIDES_SITE_URL` и `SERVICE_TOKEN` — как раньше
 2. На сайте (`apps/web`):
    - `MEDAP_RAG_API_URL` уже задан — из него берётся `wss://…/voice/ws`
    - `MEDAP_VOICE_V2=0` — только аварийный выключатель
 3. Проверить, что `wss://…/voice/ws` открывается снаружи (прокси/сертификат).
 
-Откат: `MEDAP_VOICE_V2=0` на сайте (старый звонок) или `VOICE_V2=0` на сервере
-(WS-эндпоинт закрывается).
+Откат: `MEDAP_VOICE_V2=0` на сайте (звонок отключается с понятным отказом) или
+`VOICE_V2=0` на сервере (WS-эндпоинт закрывается). Другого звонка нет.
 
 ## Ограничения этой итерации
 
