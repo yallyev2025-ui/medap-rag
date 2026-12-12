@@ -46,16 +46,18 @@ async def run() -> None:
     global _state
     started = time.monotonic()
     try:
+        # Проверяем тот же путь, что у голосовых сообщений Telegram: файл →
+        # ffmpeg → PCM16 → Fal. Звонок идёт проще (PCM уже готов), поэтому
+        # успешная самопроверка покрывает и его.
+        from app.voice.bot_audio import transcribe_any
         from app.voice.fal_stt import make_stt
 
-        stt = make_stt()
-        if not stt.enabled:
+        if not make_stt().enabled:
             _state = {"status": "off", "at": int(time.time())}
             return
-        pcm, rate = _read_pcm()
-        result = await stt.transcribe(pcm, rate, hint="боль в груди, одышка")
+        _read_pcm()  # заодно проверяем, что образец не испорчен
+        text = (await transcribe_any(SAMPLE.read_bytes(), hint="боль в груди, одышка")).strip()
         took = round((time.monotonic() - started) * 1000)
-        text = result.text.strip()
         _state = {
             "status": "ok" if text else "empty",
             "at": int(time.time()),
