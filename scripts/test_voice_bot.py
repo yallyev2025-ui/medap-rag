@@ -97,7 +97,7 @@ async def main() -> None:
     transcribed: list[str] = []
     from app.voice import bot_audio
 
-    async def fake_transcribe(data, api_key, hint=""):
+    async def fake_transcribe(data, hint=""):
         transcribed.append("voice.ogg")
         return "Какие стадии воспаления?"
 
@@ -121,7 +121,7 @@ async def main() -> None:
     ok(any("Вы спросили" in t for t, _ in m2.sent), "бот показал, что услышал")
 
     # тишина в записи → просьба повторить, лимит не тратится
-    async def silent(data, api_key, hint=""):
+    async def silent(data, hint=""):
         return "   "
 
     bot_audio.transcribe_ogg = silent  # type: ignore[assignment]
