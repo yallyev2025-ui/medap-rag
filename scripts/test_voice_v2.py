@@ -6,7 +6,7 @@
 """
 
 from app.voice import config as vc
-from app.voice import emotions, stt, tts, vad
+from app.voice import emotions, selftest, stt, tts, vad
 from app.voice import store as st_mod
 from app.voice.call_link import sign_call_token, verify_call_token
 from app.voice.metrics import record_probe, recent_probes
@@ -59,6 +59,9 @@ ok(not stt.silence(b"\x00\x40" * 16000), "громкий сигнал не сч�
 record_probe("selftest", bytes=32000, chars=12)
 probe = recent_probes()[-1]
 ok(probe["event"] == "selftest" and probe["chars"] == 12, "/ready получает последнюю попытку STT")
+sample_pcm, sample_rate = selftest._read_pcm()
+ok(sample_rate == 16000 and len(sample_pcm) > 16000 * 2, "образец самопроверки — 16 кГц PCM16")
+ok(selftest.status()["status"] == "pending", "самопроверка ждёт старта")
 
 # --- режимы и конец реплики ---------------------------------------------------
 ok(vc.ENDPOINT_TALK_MS == 800, "в разговоре конец реплики ждёт 0,8 с")
