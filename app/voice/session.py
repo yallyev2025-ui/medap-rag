@@ -772,7 +772,7 @@ class VoiceSession:
 
 
 def make_stt():
-    """Распознавание: Fal на уже подключённом ключе картинок (Groq убран)."""
+    """Распознавание: Fal на уже подключённом ключе картинок."""
     from app.voice.fal_stt import make_stt as build_stt
 
     return build_stt()

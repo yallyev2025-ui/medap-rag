@@ -12,7 +12,6 @@ import types
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 os.environ.setdefault("DATABASE_URL", "postgresql+asyncpg://u:p@localhost/db")
 os.environ.setdefault("OPENAI_API_KEY", "x")
-os.environ.setdefault("GROQ_API_KEY", "x")
 
 
 class _Anything(types.ModuleType):
