@@ -9,8 +9,23 @@ from __future__ import annotations
 import json
 import logging
 import time
+from collections import deque
+from datetime import datetime, timezone
 
 logger = logging.getLogger("medap.voice.metrics")
+
+# Последние попытки распознавания для `/ready`. Без текста и без аудио: только
+# событие, длина реплики и причина отказа. Нужно, чтобы после одного звонка
+# было видно, дошёл ли звук до сервера и что ответил провайдер.
+_probes: deque[dict[str, object]] = deque(maxlen=8)
+
+
+def record_probe(event: str, **fields: object) -> None:
+    _probes.append({"at": datetime.now(timezone.utc).isoformat(timespec="seconds"), "event": event, **fields})
+
+
+def recent_probes() -> list[dict[str, object]]:
+    return list(_probes)
 
 
 class TurnMetrics:

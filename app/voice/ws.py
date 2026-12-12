@@ -6,7 +6,7 @@ Silero не нужен.
 
 Ограничения включены всегда: размер JSON, размер кадра, время жизни, простой,
 количество одновременных сессий. При выключенном `VOICE_V2` эндпоинт отвечает
-закрытием с кодом 1013 — старый HTTP-путь продолжает работать.
+закрытием с кодом 1013: другого звонка нет, сайт показывает понятный отказ.
 """
 
 from __future__ import annotations
@@ -21,6 +21,7 @@ from app.voice import config as vc
 from app.voice import fal_stt as fal_mod
 from app.voice import protocol
 from app.voice.call_link import verify_call_token
+from app.voice.metrics import recent_probes
 from app.voice.session import VoiceSession, make_stt
 from app.voice.tts import get_tts
 from app.voice.vad import SileroVad, status as vad_status
@@ -101,6 +102,8 @@ def status() -> dict[str, object]:
         stt = make_stt().status()
     except Exception as exc:  # не даём /ready упасть из-за настроек распознавания
         stt = {"provider": "?", "enabled": False, "error": str(exc)[:200]}
+    # Последние попытки: видно, дошёл ли звук и что ответил провайдер.
+    stt = {**stt, "recent": recent_probes()}
     return {
         "enabled": bool(_settings().VOICE_V2),
         "tts": get_tts().stats(),

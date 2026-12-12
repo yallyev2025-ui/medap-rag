@@ -28,7 +28,7 @@ import httpx
 
 from app.voice import emotions, protocol, stt as stt_mod
 from app.voice import config as vc
-from app.voice.metrics import TurnMetrics
+from app.voice.metrics import TurnMetrics, record_probe
 from app.voice.store import SessionStore, Snapshot
 from app.voice.vad import Endpointer, SileroVad, rms as pcm_rms
 from app.observability.context import request_context
@@ -467,14 +467,17 @@ class VoiceSession:
         duration = len(speech) / 2 / self.sample_rate
         self._last_speech_rms = pcm_rms(speech)
         if duration * 1000 < vc.VAD_MIN_SPEECH_MS:
+            record_probe("too_short", mode=self.mode, ms=round(duration * 1000))
             return
         if not getattr(self.stt, "enabled", True):
             # Ключей распознавания нет: это не «вы тихо говорите», а сбой настройки.
             # Сказать честно один раз на реплику, а не повторять «не расслышал».
+            record_probe("disabled", mode=self.mode, ms=round(duration * 1000))
             await self._send(protocol.error("stt_unavailable", "Распознавание речи сейчас недоступно. Попробуйте позже.", retryable=True))
             await self._set_state("listening")
             return
         if stt_mod.silence(speech):
+            record_probe("silence", mode=self.mode, ms=round(duration * 1000), rms=round(self._last_speech_rms, 4))
             return
         if self.mode != "exam":
             # Экзамен не склеиваем: там длинная пауза — норма, а ответ не должен
@@ -542,6 +545,7 @@ class VoiceSession:
                     text = result.text
                 except Exception as exc:
                     logger.warning("STT хвоста не удался (%s): %s", getattr(self.stt, "name", "?"), exc)
+                    record_probe("error", mode=self.mode, bytes=len(pcm), partials=len(partials), error=str(exc)[:300])
                     if not partials:
                         # Пока распознавание шло, человек мог начать новую
                         # реплику. Её ошибку не приписываем прошлому ходу.
@@ -556,13 +560,16 @@ class VoiceSession:
             for part in parts:
                 final = stt_mod.merge_texts(final, part)
             if not final:
+                record_probe("empty", mode=self.mode, bytes=len(pcm), partials=len(partials))
                 if generation == self._generation:
                     await self._send(protocol.error("stt_empty", "Не расслышал: говорите ближе к микрофону.", retryable=True))
                     await self._set_state("listening")
                 return
             if generation != self._generation:
+                record_probe("stale", mode=self.mode, bytes=len(pcm), chars=len(final))
                 return
             self._last_stt_ms = (time.monotonic() - started) * 1000
+            record_probe("ok", mode=self.mode, bytes=len(pcm), chars=len(final), ms=round(self._last_stt_ms))
             # Поздние окна этой же реплики больше не должны присылать partial:
             # финальный текст уже готов и уходит на сайт.
             self._generation += 1
