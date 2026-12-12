@@ -156,6 +156,8 @@ def normalize_peak(pcm: bytes, target: float = 0.89) -> bytes:
 class SileroTts:
     """Один экземпляр на процесс. Потокобезопасность — через семафор и `to_thread`."""
 
+    name = "silero"
+
     def __init__(
         self,
         *,

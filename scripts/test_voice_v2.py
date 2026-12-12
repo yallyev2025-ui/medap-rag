@@ -83,6 +83,7 @@ ok("max" in got, "долгая речь принудительно заверш�
 pcm = b"\x00\x10" * 2400
 ok(len(tts.resample_pcm16(pcm, 24000, 12000)) == len(pcm) // 2, "понижение частоты вдвое")
 ok(len(tts.concat_pcm16([pcm, pcm], sample_rate=24000)) < len(pcm) * 2, "кроссфейд не добавляет длину")
+ok(tts.SileroTts.name == "silero", "у Silero есть имя для /ready")
 loud = b"\x00\x40" * 100
 ok(max(abs(int.from_bytes(loud[i:i + 2], "little", signed=True)) for i in range(0, len(loud), 2)) > 0, "подготовка сэмплов")
 cache = tts.LruCache(max_mb=1)
