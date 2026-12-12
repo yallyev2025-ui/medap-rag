@@ -20,7 +20,6 @@ from app.voice import audio_store
 from app.voice import config as vc
 from app.voice import fal_stt as fal_mod
 from app.voice import protocol
-from app.voice import selftest as voice_selftest
 from app.voice.call_link import verify_call_token
 from app.voice.metrics import last_turn, recent_probes
 from app.voice.session import VoiceSession, make_stt
@@ -105,7 +104,7 @@ def status() -> dict[str, object]:
         stt = {"provider": "?", "enabled": False, "error": str(exc)[:200]}
     # Последние попытки: видно, дошёл ли звук и что ответил провайдер.
     # Самопроверка на встроенном образце отделяет сервер от микрофона клиента.
-    stt = {**stt, "recent": recent_probes(), "selftest": voice_selftest.status()}
+    stt = {**stt, "recent": recent_probes()}
     return {
         "enabled": bool(_settings().VOICE_V2),
         "tts": get_tts().stats(),

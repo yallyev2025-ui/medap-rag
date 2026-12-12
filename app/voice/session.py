@@ -445,11 +445,6 @@ class VoiceSession:
         continuation = bool(self._recent_speech) and time.monotonic() - self._recent_at <= vc.CONTINUATION_WINDOW_SECONDS
         if continuation:
             existing = self._recent_speech + existing
-            # Звук уже вошёл в новую реплику: старый STT не должен прислать
-            # дубль или устаревший текст, пока распознаётся объединённая фраза.
-            task = self._stt_task
-            if task is not None and not task.done():
-                task.cancel()
         self._recent_speech = b""
         self._recent_at = 0.0
         record_probe("begin", mode=self.mode, source=source, continuation=continuation)

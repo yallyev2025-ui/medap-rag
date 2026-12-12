@@ -6,7 +6,7 @@
 """
 
 from app.voice import config as vc
-from app.voice import emotions, selftest, stt, tts, vad
+from app.voice import emotions, stt, tts, vad
 from app.voice import store as st_mod
 from app.voice.call_link import sign_call_token, verify_call_token
 from app.voice.metrics import TurnMetrics, last_turn, record_probe, recent_probes
@@ -56,20 +56,17 @@ ok(stt.clean_text("[Music] Спасибо за просмотр") == "", "гал
 ok(stt.clean_text("  боль   в  груди ") == "боль в груди", "пробелы")
 ok(stt.silence(b"\x00\x00" * 16000), "тишина распознана")
 ok(not stt.silence(b"\x00\x40" * 16000), "громкий сигнал не считается тишиной")
-record_probe("selftest", bytes=32000, chars=12)
+record_probe("probe", bytes=32000, chars=12)
 probe = recent_probes()[-1]
-ok(probe["event"] == "selftest" and probe["chars"] == 12, "/ready получает последнюю попытку STT")
+ok(probe["event"] == "probe" and probe["chars"] == 12, "/ready получает последнюю попытку STT")
 turn = TurnMetrics("s", 1, "talk")
 turn.set("stt_ms", 120)
 turn.emit()
 ok(last_turn()["stt_ms"] == 120, "/ready получает тайминги последнего хода")
-sample_pcm, sample_rate = selftest._read_pcm()
-ok(sample_rate == 16000 and len(sample_pcm) > 16000 * 2, "образец самопроверки — 16 кГц PCM16")
-ok(selftest.status()["status"] == "pending", "самопроверка ждёт старта")
 
 # --- режимы и конец реплики ---------------------------------------------------
 ok(vc.ENDPOINT_TALK_MS == 800, "в разговоре конец реплики ждёт 0,8 с")
-ok(2500 <= vc.ENDPOINT_EXAM_MS <= 3000, "в экзамене пауза 2,5–3 с — студент думает")
+ok(3500 <= vc.ENDPOINT_EXAM_MS <= 4500, "в экзамене пауза 4 с — студент думает")
 ok(vc.CONTINUATION_WINDOW_SECONDS >= 3.0, "продолжение мысли склеивается с запасом")
 
 # --- endpointing --------------------------------------------------------------

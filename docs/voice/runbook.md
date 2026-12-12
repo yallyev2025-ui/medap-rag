@@ -43,7 +43,7 @@ WS-эндпоинт отвечает кодом 1013.
 
 | Симптом | Причина | Действие |
 |---|---|---|
-| «Не расслышал» на любой громкости, и с пробелом тоже | STT не принял звук: ключ, формат или таймаут | `/ready` → `voice.stt.selftest` (сервер), `voice.stt.recent` (`ok`/`late`/`empty`/`silence`/`error` с `bytes`, `chars`, `ms`), `voice.stt.error` (последняя причина) и лог `Fal STT`: свой адрес / v3 / gcs / data-url и что ответил Fal |
+| «Не расслышал» на любой громкости, и с пробелом тоже | STT не принял звук: ключ, формат или таймаут | `/ready` → `voice.stt.recent` (`ok`/`late`/`empty`/`silence`/`error` с `bytes`, `chars`, `ms`), `voice.stt.error` (последняя причина) и лог `Fal STT`: свой адрес / варианты / data-URL и что ответил Fal |
 | Отвечает долго | Медленный маршрут Fal, модель STT или TTS | `/ready` → `voice.stt.model`, `voice.stt.route`/`route_ms`, `voice.stt.route_trace` (каждая попытка: модель, маршрут, мс) и `voice.last_turn` (`stt_ms`, `first_audio_ms`, `total_ms`) |
 | `voice.tts` показывает `inworld+silero` | — | основной Inworld, при сбое говорит Silero; причина — в `primary.error` |
 | `voice.tts.provider = not_loaded` | Silero не загрузилась: нет `omegaconf`, нет весов или сети | `/ready` → `voice.tts.error`; в образе должен стоять `omegaconf` (см. `requirements.txt`); пересобрать бота |
