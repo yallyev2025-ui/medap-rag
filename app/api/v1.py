@@ -655,7 +655,7 @@ async def voice_speak(payload: SpeakRequest, request: Request) -> SpeakResponse:
 
 @router.post("/voice/transcribe", response_model=TranscribeResponse)
 async def voice_transcribe(payload: TranscribeRequest, request: Request) -> TranscribeResponse:
-    """Распознать речь с микрофона сайта (Groq). Размер ограничен, как у устного ответа. Без платного OpenAI."""
+    """Распознать речь с микрофона сайта (Fal Whisper). Размер ограничен, как у устного ответа. Без платного OpenAI."""
     rate_limiter.check(payload.context.userId)
     try:
         audio = base64.b64decode(payload.audioBase64, validate=True)
@@ -667,7 +667,7 @@ async def voice_transcribe(payload: TranscribeRequest, request: Request) -> Tran
         try:
             from app.voice.bot_audio import transcribe_any
 
-            text = await transcribe_any(audio, settings.GROQ_API_KEY, payload.hint or "")
+            text = await transcribe_any(audio, payload.hint or "")
         except Exception as exc:
             raise HTTPException(status_code=502, detail="Не удалось распознать речь — повторите запись") from exc
     return TranscribeResponse(text=text)

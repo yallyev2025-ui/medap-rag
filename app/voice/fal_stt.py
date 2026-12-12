@@ -10,20 +10,21 @@
 data-URL остаётся запасным.
 
 Пустой текст при непустой речи — не «человек молчал», а повод попробовать
-другой набор параметров. Поэтому `transcribe` делает до трёх попыток и
-возвращает пусто только если все они пусты.
+другой маршрут доставки. Поэтому `transcribe` пробует свой адрес, хранилище
+Fal и data-URL и возвращает пусто только если Fal реально не расслышал.
+Если же все маршруты упали с ошибкой, это не тишина: вызывающий получает
+`SttError`, и человек видит «распознавание недоступно».
 """
 
 from __future__ import annotations
 
-import asyncio
 import base64
 import logging
 import time
 
 from app.voice import audio_store
 from app.voice import config as vc
-from app.voice.stt import SttError, SttResult, clean_text, merge_texts, wav_bytes
+from app.voice.stt import SttError, SttResult, clean_text, wav_bytes
 
 logger = logging.getLogger(__name__)
 
@@ -71,11 +72,11 @@ class FalStt:
         return result
 
     async def transcribe(self, pcm: bytes, sample_rate: int = 16000, hint: str = "", *, tail: bool = False, language: str = "ru") -> SttResult:
-        """PCM16 → текст. Длинную реплику режем на окна и распознаём параллельно.
+        """PCM16 → текст. Реплика уходит в Fal целиком, без нарезки на окна.
 
-        Почему окна: Fal Whisper уверенно отвечает на 10-секундный кусок, а
-        тридцатисекундный целиком упирался в таймаут и возвращал пустой текст.
-        Окна перекрываются на 0,4 с, поэтому стык фраз не теряется.
+        В обычном разговоре одна реплика — один запрос: так модель слышит
+        контекст фразы и не теряет слова на стыках. Окна для промежуточного
+        текста делает только сессия в экзамене (там ответ длится минуты).
         """
         if not self.enabled:
             raise SttError("IMAGE_API_KEY не задан: распознавание Fal выключено")
@@ -84,50 +85,17 @@ class FalStt:
         seconds = len(pcm) / 2 / sample_rate if sample_rate else 0.0
         if seconds <= 0:
             return SttResult("", "fal", 0.0, 0.0, 0.0)
-        plan = self._chunk_plan(len(pcm), sample_rate)
-        if len(plan) <= 1:
-            text = await self._transcribe_audio(pcm, sample_rate, hint, language)
-        else:
-            sem = asyncio.Semaphore(max(1, int(vc.FAL_STT_MAX_PARALLEL)))
-            async def one(part: bytes) -> str:
-                async with sem:
-                    return await self._transcribe_audio(part, sample_rate, hint, language)
-            pieces = await asyncio.gather(*(one(pcm[a:b]) for a, b in plan))
-            text = ""
-            for piece in pieces:
-                text = merge_texts(text, piece)
+        text = await self._transcribe_audio(pcm, sample_rate, hint, language)
         if text:
             self.last_error = ""
-            logger.info("Fal STT: %.1f с речи, окон %d, символов %d", seconds, len(plan), len(text))
+            logger.info("Fal STT: %.1f с речи, символов %d", seconds, len(text))
             return self._result(text, seconds)
         self.last_error = self.last_error or "пустой текст после всех попыток"
-        logger.warning("Fal STT: все маршруты вернули пустой текст (речь %.1f с, окон %d)", seconds, len(plan))
+        logger.warning("Fal STT: все маршруты вернули пустой текст (речь %.1f с)", seconds)
         return SttResult("", "fal", seconds, max(0.0, seconds), 0.0)
 
-    @staticmethod
-    def _chunk_plan(total_bytes: int, sample_rate: int) -> list[tuple[int, int]]:
-        chunk = max(1, int(vc.FAL_STT_CHUNK_SECONDS * sample_rate) * 2)
-        step = max(1, int((vc.FAL_STT_CHUNK_SECONDS - vc.FAL_STT_CHUNK_OVERLAP_SECONDS) * sample_rate) * 2)
-        if total_bytes <= chunk:
-            return [(0, total_bytes)]
-        plan: list[tuple[int, int]] = []
-        start = 0
-        tiny = max(1, int(2 * sample_rate) * 2)
-        while start < total_bytes:
-            end = min(start + chunk, total_bytes)
-            # Хвост короче 2 с не отправляем отдельным окном: Whisper на нём
-            # чаще возвращает пусто или выдумывает фразу. Приклеиваем к
-            # предыдущему окну.
-            if total_bytes - end < tiny and end < total_bytes:
-                end = total_bytes
-            plan.append((start, end))
-            if end >= total_bytes:
-                break
-            start += step
-        return plan
-
     async def _transcribe_audio(self, pcm: bytes, sample_rate: int, hint: str, language: str) -> str:
-        """Один кусок: перебираем маршруты, пока Fal не вернёт текст.
+        """Одна реплика целиком: перебираем маршруты, пока Fal не вернёт текст.
 
         Свой адрес больше не считается рабочим «по умолчанию»: если Fal по нему
         ничего не забрал, пробуем его хранилище и только потом data-URL. Иначе
@@ -138,13 +106,18 @@ class FalStt:
         if hint:
             base["prompt"] = hint[:400]
         errors: list[str] = []
+        # Отличаем «Fal ответил, но текста нет» от «ни один маршрут не дошёл
+        # до Fal». Второе — сбой связи или кода, и человек должен увидеть
+        # честное «распознавание недоступно», а не «говорите ближе».
+        answered = False
 
         if _public_base:
             try:
                 key = audio_store.put(wav)
                 # Свой адрес проверяем коротким таймаутом: если прокси не
-                # отдаёт файл Fal, не держим человекa лишние полминуты.
+                # отдаёт файл Fal, не держим человека лишние полминуты.
                 text = await self._request({**base, "audio_url": f"{_public_base}/voice/audio/{key}.wav"}, timeout=min(15.0, self.timeout))
+                answered = True
                 if text.strip():
                     return text
                 errors.append("свой адрес: пустой ответ")
@@ -157,6 +130,7 @@ class FalStt:
         try:
             url = await self._upload_storage(wav)
             text = await self._request({**base, "audio_url": url})
+            answered = True
             if text.strip():
                 return text
             errors.append("хранилище Fal: пустой ответ")
@@ -171,6 +145,7 @@ class FalStt:
         try:
             data_url = "data:audio/wav;base64," + base64.b64encode(wav).decode("ascii")
             text = await self._request({**base, "audio_url": data_url})
+            answered = True
             if text.strip():
                 return text
             errors.append("data-url: пустой ответ")
@@ -180,8 +155,35 @@ class FalStt:
             errors.append(f"data-url: {exc}")
 
         detail = "; ".join(errors)
+        if not answered:
+            self.last_error = (f"Fal недоступен: {detail}" if detail else "Fal недоступен")[-400:]
+            raise SttError(self.last_error)
         self.last_error = (f"пустой текст после всех попыток: {detail}" if detail else "пустой текст после всех попыток")[-400:]
         return ""
+
+    async def _request(self, payload: dict[str, object], *, timeout: float | None = None) -> str:
+        """Один вызов Fal Whisper: ключ, таймаут и честная причина отказа."""
+        import httpx
+
+        headers = {"Authorization": f"Key {self.api_key}", "Content-Type": "application/json"}
+        started = time.monotonic()
+        async with httpx.AsyncClient(timeout=timeout or self.timeout) as client:
+            response = await client.post(f"{self.base_url}/{self.model}", headers=headers, json=payload)
+        if response.status_code in (401, 403):
+            self.last_error = f"Fal {response.status_code}: ключ не принят"
+            raise FalAccessError(self.last_error)
+        if response.status_code >= 400:
+            self.last_error = f"Fal {response.status_code}: {response.text[:200]}"
+            raise SttError(self.last_error)
+        text = str(response.json().get("text") or "")
+        took = time.monotonic() - started
+        if text.strip():
+            logger.info("Fal STT: %.1f с, символов %d", took, len(text))
+        else:
+            # Тело пустого ответа безопасно (это не текст человека): по нему
+            # видно, вернул ли Fal пустой `text` или ошибку в другом поле.
+            logger.warning("Fal STT: пустой ответ за %.1f с: %s", took, response.text[:300])
+        return text
 
     def _result(self, text: str, seconds: float) -> SttResult:
         return SttResult(clean_text(text), "fal", seconds, max(0.0, seconds), 0.0)

@@ -1,8 +1,8 @@
-"""Аудио для Telegram-бота: OGG/Opus ↔ PCM16 и распознавание через Groq.
+"""Аудио для Telegram-бота: OGG/Opus ↔ PCM16 и распознавание через Fal.
 
-Зачем отдельный модуль: в Telegram голос приходит как OGG/Opus, а Groq STT и
+Зачем отдельный модуль: в Telegram голос приходит как OGG/Opus, а Fal STT и
 Silero TTS работают с PCM16. Конвертация — через ffmpeg (он уже в образе,
-Dockerfile), без платного OpenAI. Тот же движок, что у сайта: распознаём Groq,
+Dockerfile), без платного OpenAI. Тот же движок, что у сайта: распознаём Fal,
 отвечаем Silero, отправляем голосовое сообщение OGG/Opus.
 """
 
@@ -55,13 +55,13 @@ async def pcm_to_ogg(pcm: bytes, rate: int = TTS_RATE) -> bytes:
     )
 
 
-async def transcribe_ogg(data: bytes, api_key: str = "", hint: str = "") -> str:
-    """Распознать голосовое сообщение: Fal (ключ картинок) или Groq. Без OpenAI."""
+async def transcribe_ogg(data: bytes, hint: str = "") -> str:
+    """Распознать голосовое сообщение: Fal на ключе картинок. Без OpenAI."""
     from app.voice.fal_stt import make_stt
 
     stt = make_stt()
     if not stt.enabled:
-        raise SttError("Распознавание речи не настроено: нет IMAGE_API_KEY и GROQ_API_KEY")
+        raise SttError("Распознавание речи не настроено: нет IMAGE_API_KEY")
     pcm = await ogg_to_pcm(data)
     if not pcm:
         return ""
@@ -69,6 +69,6 @@ async def transcribe_ogg(data: bytes, api_key: str = "", hint: str = "") -> str:
     return result.text
 
 
-async def transcribe_any(data: bytes, api_key: str = "", hint: str = "") -> str:
+async def transcribe_any(data: bytes, hint: str = "") -> str:
     """Любой аудиофайл (OGG, WAV, MP3) → текст. Тот же путь, что у звонка."""
-    return await transcribe_ogg(data, api_key, hint)
+    return await transcribe_ogg(data, hint)

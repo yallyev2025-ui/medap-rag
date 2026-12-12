@@ -1,9 +1,9 @@
 """Общие части распознавания речи для голосового режима v2.
 
 Провайдер один — Fal Whisper (`fal_stt.py`), решение владельца 09.12.2026.
-Здесь остаются чистые функции, которые не зависят от провайдера: склейка окон
-по перекрытию, дедупликация, нарезка речи на окна, WAV в памяти и порог
-«это тишина». Они проверяются без сети.
+Здесь остаются чистые функции, которые не зависят от провайдера: склейка
+перекрывающихся фраз, дедупликация, WAV в памяти и порог «это тишина».
+Они проверяются без сети.
 
 OpenAI и Groq в голосе не используются: при сбое распознавания человек
 получает честное сообщение, а не незаметный платный вызов.
@@ -12,7 +12,6 @@ OpenAI и Groq в голосе не используются: при сбое р
 from __future__ import annotations
 
 import io
-import math
 import re
 import wave
 from array import array
@@ -117,23 +116,6 @@ def dedupe_loops(text: str, max_repeats: int = 2) -> str:
     return " ".join(out)
 
 
-def window_plan(total_samples: int, sample_rate: int, window: float = 10.0, overlap: float = 0.4) -> list[tuple[int, int]]:
-    """Неперекрывающиеся по смыслу окна: шаг `window`, хвост — остаток (он тарифицируется как 10 с)."""
-    if total_samples <= 0 or sample_rate <= 0:
-        return []
-    size = max(1, int(round(window * sample_rate)))
-    step = max(1, int(round((window - overlap) * sample_rate)))
-    plan: list[tuple[int, int]] = []
-    start = 0
-    while start < total_samples:
-        end = min(start + size, total_samples)
-        plan.append((start, end))
-        if end >= total_samples:
-            break
-        start += step
-    return plan
-
-
 def wav_bytes(pcm: bytes, sample_rate: int = 16000) -> bytes:
     """PCM16LE mono → WAV в памяти (ffmpeg не нужен)."""
     buf = io.BytesIO()
@@ -159,11 +141,6 @@ def hint_prompt(glossary: str = "", tail: str = "") -> str:
     if t:
         parts.append(t[-200:])
     return " ".join(parts)[:400]
-
-
-def billable_seconds(seconds: float) -> float:
-    """Groq тарифицирует минимум 10 секунд за запрос."""
-    return max(10.0, math.ceil(seconds))
 
 
 def silence(pcm: bytes, threshold: float | None = None) -> bool:

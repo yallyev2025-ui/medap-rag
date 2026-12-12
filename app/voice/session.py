@@ -1,8 +1,9 @@
 """Сессия голосового разговора v2 (этап 1–3).
 
 Одна WebSocket-сессия = один непрерывный разговор. Клиент присылает PCM16 16 кГц
-кадрами, сервер сам решает, когда человек начал и закончил говорить (VAD), режет
-речь на окна по 10 с и распознаёт их Groq, склеивая стыки. Финальный текст уходит в
+кадрами, сервер сам решает, когда человек начал и закончил говорить (VAD). В
+обычном разговоре реплика уходит в Fal целиком, а в экзамене — окнами, потому что
+ответ длится минутами; промежуточный текст склеивается. Финальный текст уходит в
 существующий `/api/call/turn` сайта с `tts=off`: вся логика диалога, экзамена и
 оценки остаётся там, дублировать её нельзя. Ответ приходит NDJSON-потоком; сессия
 отдаёт субтитры, эмоции и синтезированный звук (Silero) по фрагментам.
@@ -144,8 +145,8 @@ class VoiceSession:
         self._emo_invalid = 0
         self._ctx: Any = None
         self._window_start = 0
-        self._window_step = int((vc.STT_WINDOW_SECONDS - vc.STT_OVERLAP_SECONDS) * sample_rate) * 2
-        self._window_size = int(vc.STT_WINDOW_SECONDS * sample_rate) * 2
+        self._window_step = int((vc.EXAM_WINDOW_SECONDS - vc.EXAM_WINDOW_OVERLAP_SECONDS) * sample_rate) * 2
+        self._window_size = int(vc.EXAM_WINDOW_SECONDS * sample_rate) * 2
         self.closed = False
 
     # --- отправка -----------------------------------------------------------
@@ -545,7 +546,9 @@ class VoiceSession:
                         # Пока распознавание шло, человек мог начать новую
                         # реплику. Её ошибку не приписываем прошлому ходу.
                         if generation == self._generation:
-                            await self._send(protocol.error("stt_failed", "Не расслышал, повторите, пожалуйста.", retryable=True))
+                            # Это сбой распознавания, а не тихая речь:
+                            # «говорите ближе» здесь только путает.
+                            await self._send(protocol.error("stt_unavailable", "Распознавание речи сейчас недоступно. Попробуйте ещё раз через минуту.", retryable=True))
                             await self._set_state("listening")
                         return
             parts = [p for p in partials + ([text] if text else []) if p]

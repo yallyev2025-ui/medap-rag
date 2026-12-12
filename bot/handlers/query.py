@@ -281,9 +281,8 @@ async def handle_question(message: Message, db_user: User, usage_ctx: dict) -> N
 
 @router.message(F.voice, StateFilter(None))
 async def handle_voice_question(message: Message, db_user: User, usage_ctx: dict) -> None:
-    """Голосовой вопрос (подписчикам): распознаём Groq, отвечаем текстом и голосом Silero. Остальным — вежливый отказ без траты лимита."""
+    """Голосовой вопрос (подписчикам): распознаём Fal, отвечаем текстом и голосом Silero. Остальным — вежливый отказ без траты лимита."""
     from app.voice.bot_audio import transcribe_ogg
-    from config import settings
 
     if not can_use_deep(db_user):
         await message.answer(VOICE_PREMIUM_TEXT)
@@ -293,7 +292,7 @@ async def handle_voice_question(message: Message, db_user: User, usage_ctx: dict
     try:
         buffer = await message.bot.download(message.voice)
         with request_context(user_id=f"telegram:{db_user.id}", channel="telegram", workflow="SPEECH_TO_TEXT"):
-            question = await transcribe_ogg(buffer.read(), settings.GROQ_API_KEY)
+            question = await transcribe_ogg(buffer.read())
     except Exception:
         logger.exception("Ошибка распознавания голосового вопроса")
         await _set_status(status, ERROR_TEXT)

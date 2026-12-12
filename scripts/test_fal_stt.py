@@ -86,6 +86,100 @@ async def main() -> None:
     await good.transcribe(pcm, 16000)
     ok(not good.status().get("error"), "успех очищает прошлую ошибку")
 
+    # Настоящий класс обязан иметь _request. Раньше тесты подменяли метод
+    # наследником и не замечали, что в FalStt его вообще нет.
+    ok(callable(getattr(FalStt, "_request", None)), "у настоящего FalStt есть _request")
+
+    # Настоящий _request: адрес, ключ, таймаут и текст ответа.
+    import types
+
+    seen: dict[str, object] = {}
+
+    class FakeResponse:
+        status_code = 200
+        text = '{"text": "  боль в груди  "}'
+
+        def json(self) -> dict[str, object]:
+            return {"text": "  боль в груди  "}
+
+    class FakeClient:
+        def __init__(self, timeout: float | None = None, **_kwargs: object) -> None:
+            seen["timeout"] = timeout
+
+        async def __aenter__(self) -> "FakeClient":
+            return self
+
+        async def __aexit__(self, *_args: object) -> bool:
+            return False
+
+        async def post(self, url: str, **kwargs: object) -> FakeResponse:
+            seen["url"] = url
+            seen.update(kwargs)
+            return FakeResponse()
+
+    # httpx в среде проверки может не стоять: подменяем сам модуль, который
+    # `_request` импортирует внутри себя.
+    fake_httpx = types.ModuleType("httpx")
+    fake_httpx.AsyncClient = FakeClient  # type: ignore[attr-defined]
+    had_httpx = sys.modules.get("httpx")
+    sys.modules["httpx"] = fake_httpx
+    real = FalStt("key", "https://fal.run", "fal-ai/whisper", 12.0)
+    try:
+        got = await real._request({"audio_url": "x"}, timeout=5.0)
+    finally:
+        if had_httpx is None:
+            sys.modules.pop("httpx", None)
+        else:
+            sys.modules["httpx"] = had_httpx
+    ok(got == "  боль в груди  ", "настоящий _request вернул text")
+    ok(seen["url"] == "https://fal.run/fal-ai/whisper", "адрес Fal")
+    ok(seen["timeout"] == 5.0, "таймаут маршрута")
+    headers = seen["headers"]
+    ok(isinstance(headers, dict) and headers.get("Authorization") == "Key key", "ключ в заголовке")
+
+    # 401 — это отказ ключа, а не пустая речь.
+    class DeniedResponse:
+        status_code = 401
+        text = ""
+
+        def json(self) -> dict[str, object]:
+            return {}
+
+    class DeniedClient(FakeClient):
+        async def post(self, url: str, **kwargs: object) -> DeniedResponse:
+            return DeniedResponse()
+
+    fake_httpx.AsyncClient = DeniedClient  # type: ignore[attr-defined]
+    sys.modules["httpx"] = fake_httpx
+    try:
+        await real._request({"audio_url": "x"})
+    except FalAccessError:
+        ok(True, "настоящий _request: 401 — понятная ошибка ключа")
+    else:
+        ok(False, "401 должен быть FalAccessError")
+    finally:
+        if had_httpx is None:
+            sys.modules.pop("httpx", None)
+        else:
+            sys.modules["httpx"] = had_httpx
+
+    # Длинная реплика — один запрос целиком, без окон по 10 с.
+    long_pcm = b"\x00\x10" * 16000 * 25
+    whole = FakeFal()
+    ok((await whole.transcribe(long_pcm, 16000)).text != "", "25 секунд распознаны")
+    ok(len(whole.payloads) == 1, "25 секунд — один запрос, без нарезки на окна")
+
+    class Broken(FakeFal):
+        async def _request(self, payload: dict, *, timeout: float | None = None) -> str:
+            raise RuntimeError("сеть недоступна")
+
+    try:
+        await Broken().transcribe(pcm, 16000)
+    except SttError:
+        ok(True, "сбой всех маршрутов — ошибка, а не «не расслышал»")
+    else:
+        ok(False, "сбой всех маршрутов должен быть SttError")
+
     class Denied(FakeFal):
         async def _request(self, payload: dict, *, timeout: float | None = None) -> str:
             raise FalAccessError("Fal 401: ключ не принят")
