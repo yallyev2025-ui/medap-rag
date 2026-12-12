@@ -326,6 +326,6 @@ def make_stt() -> FallbackStt:
         return _stt_singleton
     from config import settings
 
-    fal = FalStt(settings.IMAGE_API_KEY, settings.IMAGE_BASE_URL, vc.FAL_STT_MODEL, vc.FAL_STT_TIMEOUT) if settings.IMAGE_API_KEY else FalStt("")
+    fal = FalStt(settings.IMAGE_API_KEY, vc.FAL_BASE_URL, vc.FAL_STT_MODEL, vc.FAL_STT_TIMEOUT) if settings.IMAGE_API_KEY else FalStt("")
     _stt_singleton = FallbackStt(fal)
     return _stt_singleton

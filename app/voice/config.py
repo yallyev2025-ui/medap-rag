@@ -13,6 +13,9 @@ from __future__ import annotations
 # стыках и была лишней. Окна остаются только в экзамене — там ответ идёт
 # минутами, и сессия показывает промежуточный текст.
 FAL_STT_MODEL = "fal-ai/whisper"
+# Адрес именно Fal: распознавание не должно зависеть от того, куда владелец
+# переключит картинки (`IMAGE_BASE_URL`). Ключ общий, сервис — Fal.
+FAL_BASE_URL = "https://fal.run"
 FAL_STT_TIMEOUT = 30.0
 STT_TIMEOUT_TAIL = 15.0
 EXAM_WINDOW_SECONDS = 10.0
