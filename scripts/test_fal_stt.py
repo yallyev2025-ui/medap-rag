@@ -44,7 +44,7 @@ class FakeFal(FalStt):
         self.uploaded = wav
         return "https://cdn.fal.test/call.wav"
 
-    async def _request(self, payload: dict) -> str:
+    async def _request(self, payload: dict, *, timeout: float | None = None) -> str:
         self.payloads.append(payload)
         return self.answers[min(len(self.payloads) - 1, len(self.answers) - 1)]
 
@@ -87,7 +87,7 @@ async def main() -> None:
     ok(not good.status().get("error"), "успех очищает прошлую ошибку")
 
     class Denied(FakeFal):
-        async def _request(self, payload: dict) -> str:
+        async def _request(self, payload: dict, *, timeout: float | None = None) -> str:
             raise FalAccessError("Fal 401: ключ не принят")
 
     try:
