@@ -326,10 +326,10 @@ class SileroTts:
 
 
 class TtsChain:
-    """Основной синтез (Inworld) и запасной (Silero) в одной подписи.
+    """Основной синтез (Inworld) и необязательный запасной (Silero).
 
-    Возвращает звук первого, кто ответил. Сбой или пустой ответ основного —
-    не повод молчать: звонок продолжается голосом Silero.
+    По умолчанию запасного нет: если Inworld не ответил, ответ остаётся
+    текстом. Silero подключается только флагом `TTS_FALLBACK=silero`.
     """
 
     def __init__(self, primary: object | None, fallback: object | None) -> None:
@@ -343,7 +343,9 @@ class TtsChain:
     @property
     def name(self) -> str:
         if self.primary is not None:
-            return str(getattr(self.primary, "name", "?")) + "+" + str(getattr(self.fallback, "name", "?"))
+            if self.fallback is not None:
+                return f"{getattr(self.primary, 'name', '?')}+{getattr(self.fallback, 'name', '?')}"
+            return str(getattr(self.primary, "name", "?"))
         return str(getattr(self.fallback, "name", "none"))
 
     async def synth(self, text: str, voice: str, rate: float = 1.0, **kwargs: object) -> TtsResult | None:
@@ -352,7 +354,8 @@ class TtsChain:
                 result = await self.primary.synth(text, voice, rate, **kwargs)  # type: ignore[attr-defined]
                 if result is not None:
                     return result
-                logger.warning("%s не озвучил фразу, пробую Silero", getattr(self.primary, "name", "?"))
+                if self.fallback is not None:
+                    logger.warning("%s не озвучил фразу, пробую запасной", getattr(self.primary, "name", "?"))
             except Exception as exc:
                 logger.warning("%s TTS не удался: %s", getattr(self.primary, "name", "?"), exc)
         if self.fallback is not None:
@@ -383,26 +386,31 @@ _singleton_lock = threading.Lock()
 def get_tts():
     """Один экземпляр на процесс: WS-звонок и Telegram-бот делят модели и кэш.
 
-    По умолчанию — Inworld через Fal, Silero в запасе. `TTS_PROVIDER=silero`
-    оставляет только локальный синтез.
+    По умолчанию — только Inworld через Fal. Silero выключен решением владельца:
+    он не создаётся и не грузится. Если нужен запасной голос, его включает
+    отдельный флаг `TTS_FALLBACK=silero`; `TTS_PROVIDER=silero` оставляет
+    только локальный синтез.
     """
     global _singleton
     if _singleton is None:
         with _singleton_lock:
             if _singleton is None:
-                silero = SileroTts(
-                    model_id=vc.SILERO_MODEL_ID,
-                    fallback_model_id=vc.SILERO_FALLBACK_MODEL_ID,
-                    sample_rate=vc.SILERO_SAMPLE_RATE,
-                    workers=vc.SILERO_WORKERS,
-                    queue=vc.SILERO_QUEUE,
-                    threads=vc.SILERO_THREADS,
-                    cache_mb=vc.TTS_CACHE_MB,
-                    max_chars=vc.TTS_MAX_CHARS,
-                    timeout=vc.TTS_TIMEOUT,
-                    enabled=True,
-                )
                 provider = (os.getenv("TTS_PROVIDER") or "inworld").strip().lower()
+                fallback_on = (os.getenv("TTS_FALLBACK") or "").strip().lower() in {"1", "silero", "true", "yes"}
+                silero = None
+                if provider == "silero" or fallback_on:
+                    silero = SileroTts(
+                        model_id=vc.SILERO_MODEL_ID,
+                        fallback_model_id=vc.SILERO_FALLBACK_MODEL_ID,
+                        sample_rate=vc.SILERO_SAMPLE_RATE,
+                        workers=vc.SILERO_WORKERS,
+                        queue=vc.SILERO_QUEUE,
+                        threads=vc.SILERO_THREADS,
+                        cache_mb=vc.TTS_CACHE_MB,
+                        max_chars=vc.TTS_MAX_CHARS,
+                        timeout=vc.TTS_TIMEOUT,
+                        enabled=True,
+                    )
                 primary = None
                 if provider != "silero":
                     try:
@@ -411,10 +419,10 @@ def get_tts():
                         if settings.IMAGE_API_KEY:
                             from app.voice.inworld_tts import InworldTts
 
-                            primary = InworldTts(settings.IMAGE_API_KEY, settings.IMAGE_BASE_URL, vc.INWORLD_TTS_MODEL, vc.INWORLD_TTS_TIMEOUT)
+                            primary = InworldTts(settings.IMAGE_API_KEY, vc.FAL_BASE_URL, vc.INWORLD_TTS_MODEL, vc.INWORLD_TTS_TIMEOUT)
                     except Exception as exc:
-                        logger.warning("Inworld TTS не подключился, остаётся Silero: %s", exc)
-                _singleton = TtsChain(primary, silero) if primary is not None else silero
+                        logger.warning("Inworld TTS не подключился: %s", exc)
+                _singleton = TtsChain(primary, silero)
     return _singleton
 
 

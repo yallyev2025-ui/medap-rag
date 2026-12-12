@@ -94,6 +94,8 @@ async def main() -> None:
     fallback = FakeFallback()
     chain = TtsChain(FakePrimary(speech), fallback)
     ok(chain.name == "inworld+silero", "имя цепочки для /ready")
+    no_fallback = TtsChain(FakePrimary(speech), None)
+    ok(no_fallback.name == "inworld" and no_fallback.stats()["fallback"] is None, "без Silero в /ready только Inworld")
     ok((await chain.synth("привет", "eugene")).provider == "inworld" and fallback.calls == 0, "основной синтез отвечает — запасной не нужен")
 
     fallback2 = FakeFallback()
