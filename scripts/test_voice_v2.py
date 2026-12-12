@@ -9,7 +9,7 @@ from app.voice import config as vc
 from app.voice import emotions, selftest, stt, tts, vad
 from app.voice import store as st_mod
 from app.voice.call_link import sign_call_token, verify_call_token
-from app.voice.metrics import record_probe, recent_probes
+from app.voice.metrics import TurnMetrics, last_turn, record_probe, recent_probes
 from app.voice.text import ACCENT, prepare_for_silero, read_pressure, split_tts
 
 checks = 0
@@ -59,6 +59,10 @@ ok(not stt.silence(b"\x00\x40" * 16000), "громкий сигнал не сч�
 record_probe("selftest", bytes=32000, chars=12)
 probe = recent_probes()[-1]
 ok(probe["event"] == "selftest" and probe["chars"] == 12, "/ready получает последнюю попытку STT")
+turn = TurnMetrics("s", 1, "talk")
+turn.set("stt_ms", 120)
+turn.emit()
+ok(last_turn()["stt_ms"] == 120, "/ready получает тайминги последнего хода")
 sample_pcm, sample_rate = selftest._read_pcm()
 ok(sample_rate == 16000 and len(sample_pcm) > 16000 * 2, "образец самопроверки — 16 кГц PCM16")
 ok(selftest.status()["status"] == "pending", "самопроверка ждёт старта")

@@ -59,6 +59,8 @@ class FalStt:
         self.model = model
         self.timeout = timeout
         self.last_error = ""
+        self.last_route = ""
+        self.last_route_ms = 0
 
     @property
     def enabled(self) -> bool:
@@ -66,6 +68,10 @@ class FalStt:
 
     def status(self) -> dict[str, object]:
         result: dict[str, object] = {"provider": "fal" if self.enabled else "off", "enabled": self.enabled, "chain": ["fal"] if self.enabled else []}
+        if self.last_route:
+            # Какой маршрут сработал и сколько занял: видно в /ready.
+            result["route"] = self.last_route
+            result["route_ms"] = self.last_route_ms
         if self.last_error:
             # Причина видна в /ready без доступа к логам (без ключей).
             result["error"] = self.last_error[:400]
@@ -97,9 +103,10 @@ class FalStt:
     async def _transcribe_audio(self, pcm: bytes, sample_rate: int, hint: str, language: str) -> str:
         """Одна реплика целиком: перебираем маршруты, пока Fal не вернёт текст.
 
-        Основной путь — официальный: файл в хранилище Fal, затем обычная
-        ссылка. Свой публичный адрес идёт вторым: если прокси не отдаёт файл,
-        Fal не должен ждать его 15 секунд впереди рабочего маршрута.
+        Быстрый путь — свой публичный адрес: Fal забирает файл сам, без
+        загрузки в хранилище. Если он не успел за короткий таймаут, идём в
+        хранилище Fal и только потом data-URL. Так разговор не ждёт 10 секунд
+        на загрузку, когда быстрый маршрут работает.
         """
         wav = wav_bytes(pcm, sample_rate)
         base: dict[str, object] = {"task": "transcribe", "language": language, "batch_size": 64, "chunk_level": "none"}
@@ -111,27 +118,18 @@ class FalStt:
         # честное «распознавание недоступно», а не «говорите ближе».
         answered = False
 
-        try:
-            url = await self._upload_storage(wav)
-            text = await self._request({**base, "audio_url": url})
-            answered = True
-            if text.strip():
-                return text
-            errors.append("хранилище Fal: пустой ответ")
-        except FalAccessError:
-            raise
-        except Exception as exc:
-            errors.append(f"хранилище Fal: {exc}")
-            logger.warning("Fal STT: хранилище Fal не сработало: %s", exc)
-
         if _public_base:
             try:
                 key = audio_store.put(wav)
-                # Свой адрес проверяем коротким таймаутом: если прокси не
-                # отдаёт файл Fal, не держим человека лишние полминуты.
-                text = await self._request({**base, "audio_url": f"{_public_base}/voice/audio/{key}.wav"}, timeout=min(15.0, self.timeout))
+                started = time.monotonic()
+                text = await self._request(
+                    {**base, "audio_url": f"{_public_base}/voice/audio/{key}.wav"},
+                    timeout=min(vc.FAL_STT_FAST_TIMEOUT, self.timeout),
+                )
                 answered = True
                 if text.strip():
+                    self.last_route = "public"
+                    self.last_route_ms = round((time.monotonic() - started) * 1000)
                     return text
                 errors.append("свой адрес: пустой ответ")
             except FalAccessError:
@@ -140,13 +138,32 @@ class FalStt:
                 errors.append(f"свой адрес: {exc}")
                 logger.warning("Fal STT: свой адрес не сработал: %s", exc)
 
+        try:
+            started = time.monotonic()
+            url = await self._upload_storage(wav)
+            text = await self._request({**base, "audio_url": url})
+            answered = True
+            if text.strip():
+                self.last_route = "storage"
+                self.last_route_ms = round((time.monotonic() - started) * 1000)
+                return text
+            errors.append("хранилище Fal: пустой ответ")
+        except FalAccessError:
+            raise
+        except Exception as exc:
+            errors.append(f"хранилище Fal: {exc}")
+            logger.warning("Fal STT: хранилище Fal не сработало: %s", exc)
+
         # Запасной путь: data-URL. Для длинного куска он тяжёлый, поэтому
         # пробуем только когда остальные маршруты уже отказали.
         try:
+            started = time.monotonic()
             data_url = "data:audio/wav;base64," + base64.b64encode(wav).decode("ascii")
             text = await self._request({**base, "audio_url": data_url})
             answered = True
             if text.strip():
+                self.last_route = "data"
+                self.last_route_ms = round((time.monotonic() - started) * 1000)
                 return text
             errors.append("data-url: пустой ответ")
         except FalAccessError:

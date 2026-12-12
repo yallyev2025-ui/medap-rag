@@ -22,7 +22,7 @@ from app.voice import fal_stt as fal_mod
 from app.voice import protocol
 from app.voice import selftest as voice_selftest
 from app.voice.call_link import verify_call_token
-from app.voice.metrics import recent_probes
+from app.voice.metrics import last_turn, recent_probes
 from app.voice.session import VoiceSession, make_stt
 from app.voice.tts import get_tts
 from app.voice.vad import SileroVad, status as vad_status
@@ -110,6 +110,7 @@ def status() -> dict[str, object]:
         "enabled": bool(_settings().VOICE_V2),
         "tts": get_tts().stats(),
         "stt": stt,
+        "last_turn": last_turn(),
         "vad": vad_status(),
         "sessions": _active,
     }

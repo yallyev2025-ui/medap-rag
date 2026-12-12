@@ -28,6 +28,15 @@ def recent_probes() -> list[dict[str, object]]:
     return list(_probes)
 
 
+# Последний завершённый ход: STT → ответ → первый звук. Видно в `/ready`,
+# чтобы «долго» проверялось цифрами, а не на слух. Текста реплик здесь нет.
+_last_turn: dict[str, object] = {}
+
+
+def last_turn() -> dict[str, object]:
+    return dict(_last_turn)
+
+
 class TurnMetrics:
     def __init__(self, session_id: str, turn_id: int, mode: str) -> None:
         self.session_id = session_id
@@ -54,4 +63,6 @@ class TurnMetrics:
             **self.data,
         }
         logger.info(json.dumps(payload, ensure_ascii=False))
+        _last_turn.clear()
+        _last_turn.update(payload)
         return payload

@@ -52,16 +52,20 @@ async def run() -> None:
         from app.voice.bot_audio import transcribe_any
         from app.voice.fal_stt import make_stt
 
-        if not make_stt().enabled:
+        stt = make_stt()
+        if not stt.enabled:
             _state = {"status": "off", "at": int(time.time())}
             return
         _read_pcm()  # заодно проверяем, что образец не испорчен
         text = (await transcribe_any(SAMPLE.read_bytes(), hint="боль в груди, одышка")).strip()
         took = round((time.monotonic() - started) * 1000)
+        info = stt.status()
         _state = {
             "status": "ok" if text else "empty",
             "at": int(time.time()),
             "ms": took,
+            "route": info.get("route"),
+            "route_ms": info.get("route_ms"),
             "expected": EXPECTED,
             "text": text[:300],
         }

@@ -327,7 +327,7 @@ class VoiceSession:
             return
         if message.t == "ptt_start":
             self.ptt = True
-            await self._begin_speech()
+            await self._begin_speech("ptt")
             return
         if message.t == "ptt_end":
             self.ptt = False
@@ -336,7 +336,7 @@ class VoiceSession:
         if message.t == "speech_start":
             # Клиентский VAD заметил речь раньше серверного: начинаем не ждать.
             if not self.endpointer.active:
-                await self._begin_speech()
+                await self._begin_speech("client")
             return
         if message.t == "cancel":
             await self.cancel(message.reason, message.turnId)
@@ -430,7 +430,7 @@ class VoiceSession:
         while sum(len(f) for f in self._ring) > self._preroll_bytes:
             self._ring.popleft()
 
-    async def _begin_speech(self) -> None:
+    async def _begin_speech(self, source: str = "vad") -> None:
         if self._capturing:
             return
         self._capturing = True
@@ -442,10 +442,17 @@ class VoiceSession:
         # Продолжение мысли: если человек задумался и заговорил снова в течение
         # нескольких секунд, склеиваем звук с прошлой репликой и распознаём
         # целиком. Поздний старт (после окна) — уже новый вопрос.
-        if self._recent_speech and time.monotonic() - self._recent_at <= vc.CONTINUATION_WINDOW_SECONDS:
+        continuation = bool(self._recent_speech) and time.monotonic() - self._recent_at <= vc.CONTINUATION_WINDOW_SECONDS
+        if continuation:
             existing = self._recent_speech + existing
+            # Звук уже вошёл в новую реплику: старый STT не должен прислать
+            # дубль или устаревший текст, пока распознаётся объединённая фраза.
+            task = self._stt_task
+            if task is not None and not task.done():
+                task.cancel()
         self._recent_speech = b""
         self._recent_at = 0.0
+        record_probe("begin", mode=self.mode, source=source, continuation=continuation)
         self._speech = bytearray(b"".join(self._ring) + existing)
         self._ring.clear()
         self.endpointer.active = True
@@ -545,7 +552,8 @@ class VoiceSession:
                     text = result.text
                 except Exception as exc:
                     logger.warning("STT хвоста не удался (%s): %s", getattr(self.stt, "name", "?"), exc)
-                    record_probe("error", mode=self.mode, bytes=len(pcm), partials=len(partials), error=str(exc)[:300])
+                    elapsed = round((time.monotonic() - started) * 1000)
+                    record_probe("error", mode=self.mode, bytes=len(pcm), partials=len(partials), ms=elapsed, error=str(exc)[:300])
                     if not partials:
                         # Пока распознавание шло, человек мог начать новую
                         # реплику. Её ошибку не приписываем прошлому ходу.
@@ -555,25 +563,35 @@ class VoiceSession:
                             await self._send(protocol.error("stt_unavailable", "Распознавание речи сейчас недоступно. Попробуйте ещё раз через минуту.", retryable=True))
                             await self._set_state("listening")
                         return
-            parts = [p for p in partials + ([text] if text else []) if p]
+            # Успешный текст не выбрасываем, даже если человек уже начал новую
+            # фразу: он это сказал, и при медленном STT именно здесь терялись
+            # целые реплики. Для устаревшей реплики берём только её хвост, без
+            # частичных окон уже новой фразы.
+            stale = generation != self._generation
+            if stale:
+                partials = []
+                parts = [text] if text else []
+            else:
+                parts = [p for p in partials + ([text] if text else []) if p]
             final = ""
             for part in parts:
                 final = stt_mod.merge_texts(final, part)
+            elapsed = round((time.monotonic() - started) * 1000)
             if not final:
-                record_probe("empty", mode=self.mode, bytes=len(pcm), partials=len(partials))
+                record_probe("empty", mode=self.mode, bytes=len(pcm), partials=len(partials), ms=elapsed)
                 if generation == self._generation:
                     await self._send(protocol.error("stt_empty", "Не расслышал: говорите ближе к микрофону.", retryable=True))
                     await self._set_state("listening")
                 return
-            if generation != self._generation:
-                record_probe("stale", mode=self.mode, bytes=len(pcm), chars=len(final))
-                return
             self._last_stt_ms = (time.monotonic() - started) * 1000
-            record_probe("ok", mode=self.mode, bytes=len(pcm), chars=len(final), ms=round(self._last_stt_ms))
+            record_probe("late" if stale else "ok", mode=self.mode, bytes=len(pcm), chars=len(final), ms=elapsed)
             # Поздние окна этой же реплики больше не должны присылать partial:
-            # финальный текст уже готов и уходит на сайт.
-            self._generation += 1
-            self._partials = {}
+            # финальный текст уже готов и уходит на сайт. Для устаревшей
+            # реплики поколение уже новое — его не сдвигаем и частичные окна
+            # новой фразы не чистим.
+            if not stale:
+                self._generation += 1
+                self._partials = {}
             self.turn_id += 1
             self._cancelled_turn = None
             self._last_transcript = final
@@ -597,6 +615,7 @@ class VoiceSession:
         metrics.mark("text_ready")
         metrics.set("stt_ms", round(self._last_stt_ms))
         metrics.set("stt_provider", getattr(self.stt, "name", "?"))
+        metrics.set("chars", len(text))
         metrics.set("speech_rms", round(self._last_speech_rms, 4))
         metrics.set("vad_end_ms", self.end_silence)
         metrics.set("bytes_in", self._bytes_in)

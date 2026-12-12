@@ -203,19 +203,25 @@ async def main() -> None:
     else:
         ok(False, "без ключа должна быть ошибка")
 
-    # Свой публичный адрес — запасной после хранилища Fal. Проверяем, что
-    # сначала файл уходит в хранилище, а ссылка на наш домен идёт второй.
+    # Свой публичный адрес — быстрый первый маршрут: Fal забирает файл сам,
+    # без загрузки в хранилище. Именно он давал 1–2 секунды в рабочей версии.
     fal_mod.set_public_base("https://bot.test")
-    own = FakeFal(["", "Какие стадии воспаления?"])
-    got = await own.transcribe(pcm, 16000)
-    ok(got.text == "Какие стадии воспаления?", "свой адрес — запасной после хранилища")
-    ok(own.uploads == 1, "файл сначала загружен в хранилище Fal")
-    second_url = str(own.payloads[1]["audio_url"])
-    ok(second_url.startswith("https://bot.test/voice/audio/") and second_url.endswith(".wav"), "свой адрес — второй маршрут")
-    key = second_url.rsplit("/", 1)[-1].removesuffix(".wav")
+    own = FakeFal()
+    await own.transcribe(pcm, 16000)
+    first_url = str(own.payloads[0]["audio_url"])
+    ok(first_url.startswith("https://bot.test/voice/audio/") and first_url.endswith(".wav"), "свой адрес — первый маршрут")
+    ok(own.uploads == 0, "при быстром маршруте хранилище Fal не нужно")
+    ok(own.last_route == "public" and "route" in own.status(), "успешный маршрут виден в /ready")
+    key = first_url.rsplit("/", 1)[-1].removesuffix(".wav")
     saved = audio_store.get(key)
     ok(saved is not None and saved[:4] == b"RIFF", "файл реально сохранён")
     ok(audio_store.get(key, now=10**9) is None, "ссылка истекает")
+
+    # Свой адрес ответил пусто — идём в хранилище Fal, а не сдаёмся.
+    slow = FakeFal(["", "Какие стадии воспаления?"])
+    got = await slow.transcribe(pcm, 16000)
+    ok(got.text == "Какие стадии воспаления?", "пустой свой адрес — хранилище Fal")
+    ok(slow.uploads == 1 and slow.last_route == "storage", "после пустого ответа сработало хранилище")
     fal_mod.set_public_base("")
 
     ok(vc.greeting_for("talk").startswith("Привет! Я Импульс"), "приветствие называет ассистента")
