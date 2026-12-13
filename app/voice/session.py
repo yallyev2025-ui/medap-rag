@@ -332,7 +332,7 @@ class VoiceSession:
             return
         if message.t == "ptt_end":
             self.ptt = False
-            await self._end_speech("ptt")
+            await self._end_speech("ptt", ptt=True)
             return
         if message.t == "speech_start":
             # Клиентский VAD заметил речь раньше серверного: начинаем не ждать.
@@ -399,7 +399,7 @@ class VoiceSession:
                 self._speech.extend(frame)
                 self._maybe_window()
                 if len(self._speech) > self._speech_cap:
-                    await self._end_speech("overflow")
+                    await self._end_speech("overflow", ptt=self.ptt)
             return
         event = self.endpointer.feed(voiced, 32)
         if not self.endpointer.active:
@@ -410,7 +410,7 @@ class VoiceSession:
             if len(self._speech) > self._speech_cap:
                 # Страховка от утечки: буфер не должен расти бесконечно. В экзамене
                 # потолок — 12,5 минут речи, обычный разговор — 30 секунд.
-                await self._end_speech("overflow")
+                await self._end_speech("overflow", ptt=self.ptt)
         if event == "start":
             if self.state == "speaking":
                 # Свой голос из динамика не должен обрывать ответ. Настоящее
@@ -439,6 +439,17 @@ class VoiceSession:
         self._partials = {}
         self._window_seq = 0
         self._window_start = 0
+        if self.mode == "exam":
+            self._window_size = int(vc.EXAM_WINDOW_SECONDS * self.sample_rate) * 2
+            self._window_step = int((vc.EXAM_WINDOW_SECONDS - vc.EXAM_WINDOW_OVERLAP_SECONDS) * self.sample_rate) * 2
+        elif self.ptt:
+            # Пока кнопка зажата, распознаём уже накопленную речь кусками:
+            # после отпускания останется только последний хвост.
+            self._window_size = int(vc.PTT_WINDOW_SECONDS * self.sample_rate) * 2
+            self._window_step = int((vc.PTT_WINDOW_SECONDS - vc.PTT_WINDOW_OVERLAP_SECONDS) * self.sample_rate) * 2
+        else:
+            self._window_size = int(vc.MAX_SPEECH_SECONDS * self.sample_rate) * 2
+            self._window_step = self._window_size
         existing = bytes(self._speech)
         # Продолжение мысли: если человек задумался и заговорил снова в течение
         # нескольких секунд, склеиваем звук с прошлой репликой и распознаём
@@ -463,7 +474,7 @@ class VoiceSession:
         await self._cancel_turn("barge_in")
         await self._set_state("listening")
 
-    async def _end_speech(self, how: str) -> None:
+    async def _end_speech(self, how: str, *, ptt: bool = False) -> None:
         self._end_reason = how
         self._capturing = False
         self.endpointer.active = False
@@ -487,22 +498,32 @@ class VoiceSession:
         if stt_mod.silence(speech):
             record_probe("silence", mode=self.mode, ms=round(duration * 1000), rms=round(self._last_speech_rms, 4))
             return
-        if self.mode != "exam":
-            # Экзамен не склеиваем: там длинная пауза — норма, а ответ не должен
-            # терять начало. В разговоре окно 3 с закрывает «я ещё думаю».
+        if self.mode != "exam" and not ptt:
+            # Экзамен и PTT не склеиваем: каждое нажатие — отдельная реплика.
+            # В обычном VAD-разговоре окно 3 с закрывает «я ещё думаю».
             self._recent_speech = speech
             self._recent_at = time.monotonic()
         generation = self._generation
-        whole = self.mode != "exam"
+        # PTT уже распознал накопленные куски во время удержания кнопки —
+        # здесь достаточно последнего хвоста. Если какое-то окно не успело
+        # или вернуло пусто, распознаём всю реплику целиком: лучше чуть
+        # медленнее, чем потерять середину фразы.
+        whole = self.mode != "exam" and not ptt
+        if ptt and not whole:
+            pending = [task for task in self._window_tasks if not task.done()]
+            if pending:
+                await asyncio.wait(pending, timeout=min(4.0, vc.FAL_STT_TIMEOUT))
+            if len(self._partials) < self._window_seq or any(not task.done() for task in self._window_tasks):
+                whole = True
         tail_start = 0 if whole else self._window_start
         tail = speech[tail_start:] if tail_start < len(speech) else b""
         await self._emit_tail(generation, tail, whole=whole)
 
     def _maybe_window(self) -> None:
-        # В разговоре реплика короткая (до 30 с): распознаём её целиком одним
-        # куском — точнее, чем окна, и не теряем начало при медленном STT.
-        # Окна нужны только в экзамене, где ответ длится минуты.
-        if self.mode != "exam":
+        # В обычном VAD-разговоре реплика короткая и уходит одним куском.
+        # В PTT и экзамене копим окна: PTT — чтобы ответить сразу после
+        # отпускания, экзамен — чтобы показывать промежуточный текст.
+        if self.mode != "exam" and not self.ptt:
             return
         while len(self._speech) - self._window_start >= self._window_size:
             window = bytes(self._speech[self._window_start:self._window_start + self._window_size])
@@ -730,6 +751,15 @@ class VoiceSession:
                         elif kind == "error":
                             await self._send(protocol.error("llm_failed", str(event.get("message") or "Сбой разговора"), retryable=True, turn_id=turn_id))
         except asyncio.CancelledError:
+            # Перебили: в историю попадает только то, что ассистент успел
+            # произнести. Иначе следующий ход выглядит так, будто он не помнит
+            # собственную недосказанную реплику.
+            partial = " ".join(said).strip()
+            last = self.history[-1] if self.history else None
+            if partial and not (last and last.get("role") == "assistant" and last.get("text") == partial):
+                self.history.append({"role": "assistant", "text": partial})
+                self.history = self.history[-vc.HISTORY_TURNS:]
+                self._save()
             await self._send({"t": "turn_end", "turnId": turn_id, "reason": "cancelled"})
             raise
         except Exception as exc:

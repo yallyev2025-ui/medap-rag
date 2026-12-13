@@ -53,6 +53,9 @@ class FalStt:
         self.last_model = ""
         self.last_route = ""
         self.last_route_ms = 0
+        # Один HTTP-клиент на процесс: переиспользуем TLS-соединение вместо
+        # нового handshake на каждую фразу.
+        self._client: object | None = None
         # Последние попытки: видно модель, маршрут, время и причину отказа.
         self.route_trace: list[dict[str, object]] = []
 
@@ -167,13 +170,20 @@ class FalStt:
         if len(self.route_trace) > 12:
             del self.route_trace[:-12]
 
-    async def _request(self, model: str, payload: dict[str, object], *, timeout: float | None = None) -> str:
-        """Один прямой POST на fal.run. Без очередей и хранилища."""
+    def _http(self):
         import httpx
 
+        if self._client is None:
+            self._client = httpx.AsyncClient(
+                timeout=self.timeout,
+                limits=httpx.Limits(max_keepalive_connections=5, max_connections=10),
+            )
+        return self._client
+
+    async def _request(self, model: str, payload: dict[str, object], *, timeout: float | None = None) -> str:
+        """Один прямой POST на fal.run. Без очередей и хранилища."""
         headers = {"Authorization": f"Key {self.api_key}", "Content-Type": "application/json"}
-        async with httpx.AsyncClient(timeout=timeout or self.timeout) as client:
-            response = await client.post(f"{self.base_url}/{model}", headers=headers, json=payload)
+        response = await self._http().post(f"{self.base_url}/{model}", headers=headers, json=payload, timeout=timeout or self.timeout)
         if response.status_code in (401, 403):
             self.last_error = f"Fal {response.status_code}: ключ не принят"
             raise FalAccessError(self.last_error)

@@ -48,6 +48,23 @@ from app.voice import ws as voice_ws  # noqa: E402
 app.include_router(voice_ws.router)
 
 
+async def _voice_keep_warm() -> None:
+    """Держим wizper и TTS тёплыми между звонками: холодный старт съедает секунды."""
+    from app.voice.fal_stt import make_stt
+    from app.voice.tts import get_tts
+
+    while True:
+        await asyncio.sleep(90)
+        try:
+            await make_stt().warmup()
+        except Exception as exc:
+            logger.warning("Прогрев STT не удался: %s", exc)
+        try:
+            await get_tts().warmup()
+        except Exception as exc:
+            logger.warning("Прогрев TTS не удался: %s", exc)
+
+
 @app.on_event("startup")
 async def _voice_v2_warmup() -> None:
     # Прогрев в фоне: не задерживает старт бота и healthcheck.
@@ -57,6 +74,7 @@ async def _voice_v2_warmup() -> None:
     from app.voice.fal_stt import make_stt
 
     asyncio.create_task(make_stt().warmup())
+    asyncio.create_task(_voice_keep_warm())
 
 # Лимит на размер тела запроса ДО парсинга в модель (батч 14, app/security/body_size.py) —
 # запас ~40% сверх декодированного MB-предела задачи: тело — это base64 (+33%) плюс

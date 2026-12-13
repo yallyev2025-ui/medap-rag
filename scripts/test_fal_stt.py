@@ -132,6 +132,7 @@ async def main() -> None:
 
     fake_httpx = types.ModuleType("httpx")
     fake_httpx.AsyncClient = FakeClient  # type: ignore[attr-defined]
+    fake_httpx.Limits = lambda **_kwargs: None  # type: ignore[attr-defined]
     had_httpx = sys.modules.get("httpx")
     sys.modules["httpx"] = fake_httpx
     real = FalStt("key", "https://fal.run", "fal-ai/wizper", "fal-ai/whisper", 12.0)
@@ -160,6 +161,7 @@ async def main() -> None:
 
     fake_httpx.AsyncClient = DeniedClient  # type: ignore[attr-defined]
     sys.modules["httpx"] = fake_httpx
+    real._client = None  # новый клиент после подмены httpx
     try:
         await real._request("fal-ai/wizper", {"audio_url": "x"})
     except FalAccessError:
