@@ -12,10 +12,15 @@ data-URL остаётся запасным.
 Пустой текст при непустой речи — не «человек молчал», а повод попробовать
 другой набор параметров. Поэтому `transcribe` делает до трёх попыток и
 возвращает пусто только если все они пусты.
+
+Длинная реплика (больше 12 с) режется на перекрывающиеся окна и распознаётся
+параллельно: один 20-секундный кусок не успевал за таймаут и давал «не
+расслышал». Короткая реплика по-прежнему уходит одним запросом.
 """
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import logging
 import threading
@@ -23,7 +28,7 @@ import time
 
 from app.voice import audio_store
 from app.voice import config as vc
-from app.voice.stt import SttError, SttResult, clean_text, wav_bytes
+from app.voice.stt import SttError, SttResult, clean_text, merge_texts, wav_bytes
 
 logger = logging.getLogger(__name__)
 
@@ -94,15 +99,80 @@ class FalStt:
             return SttResult("", "fal", 0.0, 0.0, 0.0)
         seconds = len(pcm) / 2 / sample_rate if sample_rate else 0.0
         self._answered = False
+        plan = self._chunk_plan(len(pcm), sample_rate)
+        if len(plan) <= 1:
+            text, answered = await self._transcribe_once(pcm, sample_rate, hint, language)
+            return self._finish(text, seconds, answered)
+
+        # Длинную реплику распознаём окнами параллельно: пока один кусок
+        # обрабатывается, остальные уже в работе. Это быстрее одного
+        # 20-секундного запроса и не упирается в общий таймаут.
+        sem = asyncio.Semaphore(max(1, int(vc.FAL_STT_MAX_PARALLEL)))
+
+        async def one(start: int, end: int) -> tuple[str, bool]:
+            async with sem:
+                return await self._transcribe_once(pcm[start:end], sample_rate, hint, language)
+
+        pieces = await asyncio.gather(*(one(start, end) for start, end in plan), return_exceptions=True)
+        text = ""
+        answered = False
+        last_error: Exception | None = None
+        for piece in pieces:
+            if isinstance(piece, FalAccessError):
+                raise piece
+            if isinstance(piece, Exception):
+                last_error = piece
+                logger.warning("Fal STT: окно длинной реплики не удалось: %s", piece)
+                continue
+            part_text, part_answered = piece
+            answered = answered or part_answered
+            if part_text:
+                text = merge_texts(text, part_text)
+        if text:
+            logger.info("Fal STT: %.1f с речи, окон %d, символов %d", seconds, len(plan), len(text))
+        if last_error is not None and not text:
+            self.last_error = str(last_error)[-400:]
+        return self._finish(text, seconds, answered)
+
+    @staticmethod
+    def _chunk_plan(total_bytes: int, sample_rate: int) -> list[tuple[int, int]]:
+        """Короткая реплика целиком, длинная — окнами с перекрытием.
+
+        Хвост короче 2 с не отправляем отдельным окном: Whisper на нём чаще
+        возвращает пусто или выдумывает фразу. Приклеиваем его к предыдущему.
+        """
+        if total_bytes <= 0 or sample_rate <= 0:
+            return []
+        split_after = max(1, int(vc.FAL_STT_SPLIT_AFTER_SECONDS * sample_rate) * 2)
+        if total_bytes <= split_after:
+            return [(0, total_bytes)]
+        chunk = max(2, int(vc.FAL_STT_WINDOW_SECONDS * sample_rate) * 2)
+        step = max(2, int((vc.FAL_STT_WINDOW_SECONDS - vc.FAL_STT_WINDOW_OVERLAP_SECONDS) * sample_rate) * 2)
+        tiny = max(1, int(2 * sample_rate) * 2)
+        plan: list[tuple[int, int]] = []
+        start = 0
+        while start < total_bytes:
+            end = min(start + chunk, total_bytes)
+            if total_bytes - end < tiny and end < total_bytes:
+                end = total_bytes
+            plan.append((start, end))
+            if end >= total_bytes:
+                break
+            start += step
+        return plan
+
+    async def _transcribe_once(self, pcm: bytes, sample_rate: int, hint: str, language: str) -> tuple[str, bool]:
+        """Один кусок: перебираем маршруты, пока Fal не вернёт текст."""
         wav = wav_bytes(pcm, sample_rate)
         base: dict[str, object] = {"task": "transcribe", "language": language, "batch_size": 64}
         # Первый набор — рекомендованный для качества; второй — другой режим
-        # разбивки, если первый вернул пусто.
+        # разбивки, если первый вернул пустой текст.
         variants: list[dict[str, object]] = [
             {**base, "chunk_level": "none", **({"prompt": hint[:400]} if hint else {})},
             {**base, "chunk_level": "segment"},
         ]
 
+        answered = False
         file_url = ""
         try:
             file_url = await self._upload(wav)
@@ -115,19 +185,26 @@ class FalStt:
         for label, variant in (("file/none", variants[0]), ("file/segment", variants[1])):
             if not file_url:
                 break
-            text = await self._try({**variant, "audio_url": file_url}, label)
+            text, reached = await self._try({**variant, "audio_url": file_url}, label)
+            answered = answered or reached
             if text:
-                self.last_error = ""
-                return self._result(text, seconds)
+                return text, answered
+            if not reached:
+                # Таймаут/сеть: повторять тот же адрес с другим chunk_level
+                # бессмысленно, это только добавляет 8 секунд ожидания.
+                break
 
         # Запасной путь: data-URL (быстрый, но не всякий разбор его принимает).
         data_url = "data:audio/wav;base64," + base64.b64encode(wav).decode("ascii")
-        text = await self._try({**variants[0], "audio_url": data_url}, "data")
+        text, reached = await self._try({**variants[0], "audio_url": data_url}, "data")
+        return text, answered or reached
+
+    def _finish(self, text: str, seconds: float, answered: bool) -> SttResult:
+        self._answered = answered
         if text:
             self.last_error = ""
             return self._result(text, seconds)
-
-        if not self._answered:
+        if not answered:
             # Ни один запрос не дошёл до Fal: это сбой связи/ключа, а не тишина.
             self.last_error = (self.last_error or "Fal недоступен")[-400:]
             raise SttError(self.last_error)
@@ -148,7 +225,7 @@ class FalStt:
         if len(self.route_trace) > 12:
             del self.route_trace[:-12]
 
-    async def _try(self, payload: dict[str, object], route: str) -> str:
+    async def _try(self, payload: dict[str, object], route: str) -> tuple[str, bool]:
         started = time.monotonic()
         try:
             text = await self._request(payload)
@@ -158,13 +235,13 @@ class FalStt:
         except Exception as exc:
             self._trace(route, started, False, str(exc))
             logger.warning("Fal STT (%s): попытка не удалась: %s", route, exc)
-            return ""
+            return "", False
         ok = bool(text.strip())
         self._trace(route, started, ok)
         if ok:
             self.last_route = route
             self.last_route_ms = round((time.monotonic() - started) * 1000)
-        return text
+        return text, True
 
     def _result(self, text: str, seconds: float) -> SttResult:
         return SttResult(clean_text(text), "fal", seconds, max(0.0, seconds), 0.0)
@@ -348,6 +425,6 @@ def make_stt() -> FallbackStt:
             return _stt_singleton
         from config import settings
 
-        fal = FalStt(settings.IMAGE_API_KEY, settings.IMAGE_BASE_URL, vc.FAL_STT_MODEL, vc.FAL_STT_TIMEOUT) if settings.IMAGE_API_KEY else FalStt("")
+        fal = FalStt(settings.IMAGE_API_KEY, vc.FAL_BASE_URL, vc.FAL_STT_MODEL, vc.FAL_STT_TIMEOUT) if settings.IMAGE_API_KEY else FalStt("")
         _stt_singleton = FallbackStt(fal)
         return _stt_singleton

@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import inspect
 import os
 import sys
 
@@ -178,22 +179,35 @@ async def main() -> None:
         else:
             sys.modules["httpx"] = had_httpx
 
-    # Длинная реплика — один запрос целиком, без окон по 10 с.
+    # Короткая реплика — по-прежнему один запрос.
+    short = FakeFal()
+    await short.transcribe(pcm, 16000)
+    ok(len(short.payloads) == 1, "короткая реплика — один запрос")
+
+    # Длинная реплика — параллельные окна, а не один 25-секундный запрос:
+    # именно он не успевал за таймаут и давал «не расслышал».
     long_pcm = b"\x00\x10" * 16000 * 25
     whole = FakeFal()
     ok((await whole.transcribe(long_pcm, 16000)).text != "", "25 секунд распознаны")
-    ok(len(whole.payloads) == 1, "25 секунд — один запрос, без нарезки на окна")
+    ok(len(whole.payloads) > 1, "25 секунд — несколько окон")
 
     class Broken(FakeFal):
+        def __init__(self) -> None:
+            super().__init__()
+            self.calls = 0
+
         async def _request(self, payload: dict, *, timeout: float | None = None) -> str:
+            self.calls += 1
             raise RuntimeError("сеть недоступна")
 
+    broken = Broken()
     try:
-        await Broken().transcribe(pcm, 16000)
+        await broken.transcribe(pcm, 16000)
     except SttError:
         ok(True, "сбой всех маршрутов — ошибка, а не «не расслышал»")
     else:
         ok(False, "сбой всех маршрутов должен быть SttError")
+    ok(broken.calls == 2, "после таймаута не повторяем тот же URL с segment")
 
     class Denied(FakeFal):
         async def _request(self, payload: dict, *, timeout: float | None = None) -> str:
@@ -205,6 +219,12 @@ async def main() -> None:
         ok(True, "отказ ключа не маскируется пустым ответом")
     else:
         ok(False, "401 должен быть ошибкой доступа")
+
+    # Адрес голоса не зависит от настройки картинок: если IMAGE_BASE_URL
+    # переключат на релей/другого провайдера, распознавание не должно уехать
+    # туда вместе с ним.
+    ok(vc.FAL_BASE_URL == "https://fal.run", "голос идёт на прямой адрес Fal")
+    ok("IMAGE_BASE_URL" not in inspect.getsource(fal_mod.make_stt), "STT не зависит от настройки картинок")
 
     wrapper = FallbackStt(FalStt("test-key"))
     ok(wrapper.name == "fal" and wrapper.enabled, "цепочка из одного Fal")

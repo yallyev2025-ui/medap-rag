@@ -419,7 +419,7 @@ def get_tts():
                         if settings.IMAGE_API_KEY:
                             from app.voice.inworld_tts import InworldTts
 
-                            primary = InworldTts(settings.IMAGE_API_KEY, settings.IMAGE_BASE_URL, vc.INWORLD_TTS_MODEL, vc.INWORLD_TTS_TIMEOUT)
+                            primary = InworldTts(settings.IMAGE_API_KEY, vc.FAL_BASE_URL, vc.INWORLD_TTS_MODEL, vc.INWORLD_TTS_TIMEOUT)
                     except Exception as exc:
                         logger.warning("Inworld TTS не подключился: %s", exc)
                 _singleton = TtsChain(primary, silero)
