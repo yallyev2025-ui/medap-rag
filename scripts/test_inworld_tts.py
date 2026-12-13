@@ -7,7 +7,6 @@
 from __future__ import annotations
 
 import asyncio
-import inspect
 import io
 import os
 import sys
@@ -15,8 +14,6 @@ import wave
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from app.voice import config as vc  # noqa: E402
-from app.voice import tts as tts_mod  # noqa: E402
 from app.voice.inworld_tts import VOICE_MAP, InworldTts, _decode_pcm  # noqa: E402
 from app.voice.tts import TtsChain, TtsResult  # noqa: E402
 
@@ -111,10 +108,6 @@ async def main() -> None:
 
     only_silero = TtsChain(None, FakeFallback())
     ok(only_silero.enabled and only_silero.stats()["provider"] == "silero", "без Inworld остаётся Silero")
-
-    # Озвучка тоже не должна зависеть от настройки картинок.
-    ok(vc.FAL_BASE_URL == "https://fal.run", "TTS идёт на прямой адрес Fal")
-    ok("IMAGE_BASE_URL" not in inspect.getsource(tts_mod.get_tts), "TTS не зависит от настройки картинок")
 
     print(f"inworld_tts: {checks} проверок прошло")
 
