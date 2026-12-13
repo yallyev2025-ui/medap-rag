@@ -52,10 +52,11 @@ app.include_router(voice_ws.router)
 async def _voice_v2_warmup() -> None:
     # Прогрев в фоне: не задерживает старт бота и healthcheck.
     asyncio.create_task(voice_ws.warmup())
-    # Самопроверка распознавания: результат виден в /ready → voice.stt.selftest.
-    from app.voice import selftest as voice_selftest
+    # Лёгкий прогрев STT: 0,3 с аудио в wizper, чтобы модель проснулась до
+    # первой фразы человека. Результат не важен, ошибка не валит процесс.
+    from app.voice.fal_stt import make_stt
 
-    asyncio.create_task(voice_selftest.run())
+    asyncio.create_task(make_stt().warmup())
 
 # Лимит на размер тела запроса ДО парсинга в модель (батч 14, app/security/body_size.py) —
 # запас ~40% сверх декодированного MB-предела задачи: тело — это base64 (+33%) плюс

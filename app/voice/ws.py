@@ -18,9 +18,7 @@ from fastapi import APIRouter, HTTPException, Response, WebSocket, WebSocketDisc
 
 from app.voice import audio_store
 from app.voice import config as vc
-from app.voice import fal_stt as fal_mod
 from app.voice import protocol
-from app.voice import selftest as voice_selftest
 from app.voice.call_link import verify_call_token
 from app.voice.metrics import last_turn, recent_probes
 from app.voice.session import VoiceSession, make_stt
@@ -105,7 +103,7 @@ def status() -> dict[str, object]:
         stt = {"provider": "?", "enabled": False, "error": str(exc)[:200]}
     # Последние попытки: видно, дошёл ли звук и что ответил провайдер.
     # Самопроверка на встроенном образце отделяет сервер от микрофона клиента.
-    stt = {**stt, "recent": recent_probes(), "selftest": voice_selftest.status()}
+    stt = {**stt, "recent": recent_probes()}
     return {
         "enabled": bool(_settings().VOICE_V2),
         "tts": get_tts().stats(),
@@ -127,12 +125,6 @@ async def voice_ws(ws: WebSocket) -> None:
     if verdict is None:
         await ws.close(code=1008, reason="bad token")
         return
-    # Публичный адрес бота: по нему Fal заберёт файл, если его хранилище
-    # недоступно. Приходит в Host прокси; локально не используется.
-    host = (ws.headers.get("x-forwarded-host") or ws.headers.get("host") or "").split(",")[0].strip()
-    if host:
-        proto = (ws.headers.get("x-forwarded-proto") or "https").split(",")[0].strip() or "https"
-        fal_mod.set_public_base(f"{proto}://{host}")
     site = _site_url(settings)
     if not site:
         await ws.close(code=1011, reason="site url not configured")

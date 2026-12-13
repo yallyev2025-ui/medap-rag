@@ -30,6 +30,7 @@ from app.voice import emotions, protocol, stt as stt_mod
 from app.voice import config as vc
 from app.voice.metrics import TurnMetrics, record_probe
 from app.voice.store import SessionStore, Snapshot
+from app.voice.text import split_tts
 from app.voice.vad import Endpointer, SileroVad, rms as pcm_rms
 from app.observability.context import request_context
 
@@ -760,40 +761,63 @@ class VoiceSession:
         self._emo_invalid += parsed.invalid
         for cue in parsed.cues:
             await self._send(emotions.to_wire(cue, turn_id))
-        seq += 1
-        await self._send({"t": "sentence", "text": clean, "seq": seq, "turnId": turn_id, "part": event.get("part")})
-        said.append(clean)
-        if self._cancelled_turn == turn_id:
-            return seq
-        result = await self.tts.synth(clean, self.persona.voice, self.rate)
-        if result is None:
-            return seq
-        metrics.mark("first_audio" if "first_audio" not in metrics.marks else f"audio_{seq}")
-        if "agent_a_first_ms" not in metrics.data:
-            # Первый звук агента A: конспект уже загружен, поиск не ждём.
-            first = round(metrics.marks.get("first_audio", 0))
-            metrics.set("agent_a_first_ms", first)
-            metrics.set("tts_first_ms", first)
-        await self._set_state("speaking")
-        duration_ms = int(len(result.audio) / 2 / result.sample_rate * 1000) if result.fmt == "pcm16" else 0
-        await self._send(
-            {
-                "t": JSON_AUDIO,
-                "seq": seq,
-                "format": result.fmt,
-                "sampleRate": result.sample_rate,
-                "durationMs": duration_ms,
-                "text": clean,
-                "turnId": turn_id,
-                "provider": result.provider,
-                "cached": result.cached,
-            }
-        )
-        for offset in range(0, len(result.audio), AUDIO_CHUNK):
-            if self._cancelled_turn == turn_id:
-                return seq
-            await self._send_bytes(result.audio[offset:offset + AUDIO_CHUNK])
-        await self._send({"t": "audio_end", "seq": seq, "turnId": turn_id})
+
+        # Первый звук должен появиться как можно раньше: длинное предложение
+        # режем на короткие куски и синтезируем их параллельно. Первый кусок
+        # обычно в 2–3 раза короче целого предложения, поэтому речь стартует
+        # раньше, а не после синтеза всей фразы.
+        chunks = split_tts(clean, limit=vc.TTS_CHUNK_CHARS) or [clean]
+        sem = asyncio.Semaphore(3)
+
+        async def synth(chunk: str):
+            async with sem:
+                return await self.tts.synth(chunk, self.persona.voice, self.rate)
+
+        tasks = [asyncio.create_task(synth(chunk)) for chunk in chunks]
+        try:
+            for chunk, task in zip(chunks, tasks):
+                seq += 1
+                await self._send({"t": "sentence", "text": chunk, "seq": seq, "turnId": turn_id, "part": event.get("part")})
+                said.append(chunk)
+                if self._cancelled_turn == turn_id:
+                    return seq
+                try:
+                    result = await task
+                except Exception as exc:
+                    logger.warning("TTS куска не удался: %s", exc)
+                    result = None
+                if result is None:
+                    continue
+                metrics.mark("first_audio" if "first_audio" not in metrics.marks else f"audio_{seq}")
+                if "agent_a_first_ms" not in metrics.data:
+                    # Первый звук агента A: конспект уже загружен, поиск не ждём.
+                    first = round(metrics.marks.get("first_audio", 0))
+                    metrics.set("agent_a_first_ms", first)
+                    metrics.set("tts_first_ms", first)
+                await self._set_state("speaking")
+                duration_ms = int(len(result.audio) / 2 / result.sample_rate * 1000) if result.fmt == "pcm16" else 0
+                await self._send(
+                    {
+                        "t": JSON_AUDIO,
+                        "seq": seq,
+                        "format": result.fmt,
+                        "sampleRate": result.sample_rate,
+                        "durationMs": duration_ms,
+                        "text": chunk,
+                        "turnId": turn_id,
+                        "provider": result.provider,
+                        "cached": result.cached,
+                    }
+                )
+                for offset in range(0, len(result.audio), AUDIO_CHUNK):
+                    if self._cancelled_turn == turn_id:
+                        return seq
+                    await self._send_bytes(result.audio[offset:offset + AUDIO_CHUNK])
+                await self._send({"t": "audio_end", "seq": seq, "turnId": turn_id})
+        finally:
+            for task in tasks:
+                if not task.done():
+                    task.cancel()
         return seq
 
 

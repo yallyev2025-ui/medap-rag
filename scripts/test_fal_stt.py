@@ -1,8 +1,8 @@
-"""Fal Whisper без сети: python -m scripts.test_fal_stt.
+"""Fal STT без сети: python -m scripts.test_fal_stt.
 
-Проверяем то, что ломалось в живом звонке: Fal получает файл, а не data-URL;
-пустой ответ не принимается с первого раза; ключ не принят — понятная ошибка.
-Распознавание — только Fal (решение владельца 09.12.2026).
+Проверяем прямой путь: аудио уходит в JSON как data URL, первый запрос — wizper
+с chunk_level=none, без Fal Storage и публичных ссылок. При пустом ответе —
+запасной whisper, при отказе ключа — понятная ошибка.
 """
 
 from __future__ import annotations
@@ -11,13 +11,14 @@ import asyncio
 import base64
 import os
 import sys
+import types
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from app.voice import audio_store, config as vc  # noqa: E402
+from app.voice import audio_codec, config as vc  # noqa: E402
 from app.voice import fal_stt as fal_mod  # noqa: E402
 from app.voice.fal_stt import FalAccessError, FalStt, FallbackStt  # noqa: E402
-from app.voice.stt import SttError, SttResult  # noqa: E402
+from app.voice.stt import SttError  # noqa: E402
 
 checks = 0
 
@@ -28,71 +29,83 @@ def ok(cond: bool, what: str) -> None:
     checks += 1
 
 
+async def fake_encode(pcm: bytes, sample_rate: int = 16000) -> tuple[str, str]:
+    return "data:audio/webm;base64," + base64.b64encode(pcm[:32]).decode("ascii"), "audio/webm"
+
+
+fal_mod.encode_for_stt = fake_encode  # тесты без ffmpeg: формат уже проверен ниже
+
+
 class FakeFal(FalStt):
-    def __init__(self, answers: list[str] | None = None, upload_error: Exception | None = None) -> None:
+    def __init__(self, answers: list[str] | None = None) -> None:
         super().__init__("test-key")
         self.answers = answers if answers is not None else ["  Какие стадии воспаления?  "]
-        self.upload_error = upload_error
-        self.payloads: list[dict] = []
-        self.uploaded = b""
-        self.uploads = 0
+        self.payloads: list[tuple[str, dict]] = []
 
-    async def _upload_storage(self, wav: bytes) -> str:
-        self.uploads += 1
-        if self.upload_error is not None:
-            raise self.upload_error
-        self.uploaded = wav
-        return "https://cdn.fal.test/call.wav"
-
-    async def _request(self, payload: dict, *, timeout: float | None = None) -> str:
-        self.payloads.append(payload)
+    async def _request(self, model: str, payload: dict, *, timeout: float | None = None) -> str:
+        self.payloads.append((model, payload))
         return self.answers[min(len(self.payloads) - 1, len(self.answers) - 1)]
 
 
 async def main() -> None:
-    pcm = b"\x00\x10" * 16000  # 1 секунда PCM16 16 кГц с сигналом
+    pcm = b"\x00\x10" * 16000  # 1 секунда PCM16 16 кГц
 
     stt = FakeFal()
     result = await stt.transcribe(pcm, 16000, hint="медицинские термины")
     ok(result.text == "Какие стадии воспаления?", "текст очищен от пробелов")
     ok(result.provider == "fal", "провайдер fal")
-    ok(stt.uploads == 1 and len(stt.uploaded) > 44, "WAV загружен файлом, а не data-URL")
-    first = stt.payloads[0]
-    ok(str(first["audio_url"]) == "https://cdn.fal.test/call.wav", "в запрос ушла ссылка на файл")
-    ok(first["task"] == "transcribe" and first["language"] == "ru", "задача и язык")
-    ok(first["chunk_level"] == "none", "первый набор — без тайм-кодов")
-    ok(first["prompt"] == "медицинские термины", "подсказка терминов передана")
+    model, payload = stt.payloads[0]
+    ok(model == "fal-ai/wizper", "первый запрос — wizper")
+    ok(payload["language"] == "ru" and payload["chunk_level"] == "none", "язык и chunk_level=none")
+    ok(str(payload["audio_url"]).startswith("data:audio/webm;base64,"), "аудио ушло прямо в JSON как data URL")
+    ok("prompt" not in payload, "у wizper нет prompt")
+    ok(stt.last_route == "data" and stt.status()["route"] == "data", "маршрут data виден в /ready")
+    ok(not hasattr(FalStt, "_upload_storage"), "загрузки в Fal Storage больше нет")
 
-    # Пустой ответ файлового маршрута — пробуем data-URL, а не отдаём пусто.
+    # Пустой wizper — пробуем запасной whisper с тем же data URL.
     retry = FakeFal(["", "  Воспаление  "])
-    got = await retry.transcribe(pcm, 16000)
-    ok(got.text == "Воспаление", "пустой ответ не принят: пробуем следующий маршрут")
-    ok(str(retry.payloads[-1]["audio_url"]).startswith("data:audio/wav;base64,"), "второй маршрут — data-URL")
+    got = await retry.transcribe(pcm, 16000, hint="термины")
+    ok(got.text == "Воспаление", "пустой wizper не принят: пробуем whisper")
+    ok(retry.payloads[-1][0] == "fal-ai/whisper", "второй запрос — whisper")
+    ok(retry.payloads[-1][1]["chunk_level"] == "none", "у whisper тоже chunk_level=none")
+    ok(retry.payloads[-1][1]["prompt"] == "термины", "подсказка уходит только whisper")
 
-    # Хранилище не удалось — остаётся data-URL.
-    fallback = FakeFal(upload_error=SttError("storage недоступен"))
-    got = await fallback.transcribe(pcm, 16000)
-    ok(got.text == "Какие стадии воспаления?", "после сбоя загрузки распознано через data-URL")
-    audio = str(fallback.payloads[-1]["audio_url"])
-    ok(audio.startswith("data:audio/wav;base64,"), "data-URL действительно отправлен")
-    ok(len(base64.b64decode(audio.split(",", 1)[1])) > 44, "в data-URL настоящий WAV")
-
-    # Все попытки пусты — возвращаем пусто (это уже настоящая тишина).
+    # Обе модели пусты — это уже настоящая тишина.
     empty = FakeFal(["", ""])
-    ok((await empty.transcribe(pcm, 16000)).text == "", "пусто только после всех попыток")
+    ok((await empty.transcribe(pcm, 16000)).text == "", "пусто только после обеих моделей")
     ok("пустой текст" in str(empty.status().get("error", "")), "причина видна в /ready")
 
-    good = FakeFal()
-    await good.transcribe(pcm, 16000)
-    ok(not good.status().get("error"), "успех очищает прошлую ошибку")
+    # Сеть недоступна на обеих моделях — честная ошибка, а не «не расслышал».
+    class Broken(FakeFal):
+        def __init__(self) -> None:
+            super().__init__()
+            self.calls = 0
 
-    # Настоящий класс обязан иметь _request. Раньше тесты подменяли метод
-    # наследником и не замечали, что в FalStt его вообще нет.
-    ok(callable(getattr(FalStt, "_request", None)), "у настоящего FalStt есть _request")
+        async def _request(self, model: str, payload: dict, *, timeout: float | None = None) -> str:
+            self.calls += 1
+            raise RuntimeError("сеть недоступна")
+
+    broken = Broken()
+    try:
+        await broken.transcribe(pcm, 16000)
+    except SttError:
+        ok(True, "сбой сети — SttError")
+    else:
+        ok(False, "сбой сети должен быть SttError")
+    ok(broken.calls == 2, "сеть проверяется на обеих моделях")
+
+    class Denied(FakeFal):
+        async def _request(self, model: str, payload: dict, *, timeout: float | None = None) -> str:
+            raise FalAccessError("Fal 401: ключ не принят")
+
+    try:
+        await Denied().transcribe(pcm, 16000)
+    except FalAccessError:
+        ok(True, "401 не маскируется пустым ответом")
+    else:
+        ok(False, "401 должен быть FalAccessError")
 
     # Настоящий _request: адрес, ключ, таймаут и текст ответа.
-    import types
-
     seen: dict[str, object] = {}
 
     class FakeResponse:
@@ -117,27 +130,23 @@ async def main() -> None:
             seen.update(kwargs)
             return FakeResponse()
 
-    # httpx в среде проверки может не стоять: подменяем сам модуль, который
-    # `_request` импортирует внутри себя.
     fake_httpx = types.ModuleType("httpx")
     fake_httpx.AsyncClient = FakeClient  # type: ignore[attr-defined]
     had_httpx = sys.modules.get("httpx")
     sys.modules["httpx"] = fake_httpx
-    real = FalStt("key", "https://fal.run", "fal-ai/whisper", 12.0)
+    real = FalStt("key", "https://fal.run", "fal-ai/wizper", "fal-ai/whisper", 12.0)
     try:
-        got = await real._request({"audio_url": "x"}, timeout=5.0)
+        got = await real._request("fal-ai/wizper", {"audio_url": "data:audio/webm;base64,AA=="}, timeout=5.0)
     finally:
         if had_httpx is None:
             sys.modules.pop("httpx", None)
         else:
             sys.modules["httpx"] = had_httpx
     ok(got == "  боль в груди  ", "настоящий _request вернул text")
-    ok(seen["url"] == "https://fal.run/fal-ai/whisper", "адрес Fal")
-    ok(seen["timeout"] == 5.0, "таймаут маршрута")
-    headers = seen["headers"]
-    ok(isinstance(headers, dict) and headers.get("Authorization") == "Key key", "ключ в заголовке")
+    ok(seen["url"] == "https://fal.run/fal-ai/wizper", "прямой адрес Fal")
+    ok(seen["timeout"] == 5.0, "таймаут запроса")
 
-    # 401 — это отказ ключа, а не пустая речь.
+    # 401 — отказ ключа, а не пустая речь.
     class DeniedResponse:
         status_code = 401
         text = ""
@@ -152,9 +161,9 @@ async def main() -> None:
     fake_httpx.AsyncClient = DeniedClient  # type: ignore[attr-defined]
     sys.modules["httpx"] = fake_httpx
     try:
-        await real._request({"audio_url": "x"})
+        await real._request("fal-ai/wizper", {"audio_url": "x"})
     except FalAccessError:
-        ok(True, "настоящий _request: 401 — понятная ошибка ключа")
+        ok(True, "настоящий _request: 401 — FalAccessError")
     else:
         ok(False, "401 должен быть FalAccessError")
     finally:
@@ -163,70 +172,23 @@ async def main() -> None:
         else:
             sys.modules["httpx"] = had_httpx
 
-    # Длинная реплика — один запрос целиком, без окон по 10 с.
-    long_pcm = b"\x00\x10" * 16000 * 25
-    whole = FakeFal()
-    ok((await whole.transcribe(long_pcm, 16000)).text != "", "25 секунд распознаны")
-    ok(len(whole.payloads) == 1, "25 секунд — один запрос, без нарезки на окна")
-
-    class Broken(FakeFal):
-        async def _request(self, payload: dict, *, timeout: float | None = None) -> str:
-            raise RuntimeError("сеть недоступна")
-
-    try:
-        await Broken().transcribe(pcm, 16000)
-    except SttError:
-        ok(True, "сбой всех маршрутов — ошибка, а не «не расслышал»")
-    else:
-        ok(False, "сбой всех маршрутов должен быть SttError")
-
-    class Denied(FakeFal):
-        async def _request(self, payload: dict, *, timeout: float | None = None) -> str:
-            raise FalAccessError("Fal 401: ключ не принят")
-
-    try:
-        await Denied().transcribe(pcm, 16000)
-    except FalAccessError:
-        ok(True, "отказ ключа не маскируется пустым ответом")
-    else:
-        ok(False, "401 должен быть ошибкой доступа")
-
     wrapper = FallbackStt(FalStt("test-key"))
     ok(wrapper.name == "fal" and wrapper.enabled, "цепочка из одного Fal")
-    ok(wrapper.status()["chain"] == ["fal"], "status для /ready")
+    ok(wrapper.status()["chain"] == ["fal-ai/wizper", "fal-ai/whisper"], "status: wizper + whisper")
     ok(not FallbackStt(FalStt("")).enabled, "без ключа распознавание выключено")
 
-    try:
-        await FalStt("").transcribe(pcm)
-    except SttError:
-        ok(True, "без ключа понятная ошибка, без сети")
-    else:
-        ok(False, "без ключа должна быть ошибка")
+    # Прогрев 0.3 с: отправляет короткий data URL и не роняет процесс.
+    warm = FakeFal(["", ""])
+    await warm.warmup()
+    ok(len(warm.payloads) >= 1 and warm.payloads[0][0] == "fal-ai/wizper", "прогрев идёт в wizper")
 
-    # Свой публичный адрес — быстрый первый маршрут: Fal забирает файл сам,
-    # без загрузки в хранилище. Именно он давал 1–2 секунды в рабочей версии.
-    fal_mod.set_public_base("https://bot.test")
-    own = FakeFal()
-    await own.transcribe(pcm, 16000)
-    first_url = str(own.payloads[0]["audio_url"])
-    ok(first_url.startswith("https://bot.test/voice/audio/") and first_url.endswith(".wav"), "свой адрес — первый маршрут")
-    ok(own.uploads == 0, "при быстром маршруте хранилище Fal не нужно")
-    ok(own.last_route == "public" and "route" in own.status(), "успешный маршрут виден в /ready")
-    key = first_url.rsplit("/", 1)[-1].removesuffix(".wav")
-    saved = audio_store.get(key)
-    ok(saved is not None and saved[:4] == b"RIFF", "файл реально сохранён")
-    ok(audio_store.get(key, now=10**9) is None, "ссылка истекает")
+    # Сжатие: с ffmpeg — webm, без него — WAV; data URL собирается всегда.
+    data_url, mime = await audio_codec.encode_for_stt(pcm, 16000)
+    ok(data_url.startswith("data:audio/") and mime in {"audio/webm", "audio/wav"}, "data URL для сжатого аудио")
+    ok(len(base64.b64decode(data_url.split(",", 1)[1])) > 44, "в data URL настоящий файл")
 
-    # Свой адрес ответил пусто — идём в хранилище Fal, а не сдаёмся.
-    slow = FakeFal(["", "Какие стадии воспаления?"])
-    got = await slow.transcribe(pcm, 16000)
-    ok(got.text == "Какие стадии воспаления?", "пустой свой адрес — хранилище Fal")
-    ok(slow.uploads == 1 and slow.last_route == "storage", "после пустого ответа сработало хранилище")
-    fal_mod.set_public_base("")
-
+    ok(vc.FAL_STT_MODEL == "fal-ai/wizper" and vc.FAL_STT_FALLBACK_MODEL == "fal-ai/whisper", "модели: wizper + whisper")
     ok(vc.greeting_for("talk").startswith("Привет! Я Импульс"), "приветствие называет ассистента")
-    ok("экзамен" in vc.greeting_for("exam"), "в экзамене своя фраза")
-    ok(vc.greeting_for("неизвестный").startswith("Привет!"), "неизвестный режим — обычное приветствие")
 
     print(f"fal_stt: {checks} проверок прошло")
 

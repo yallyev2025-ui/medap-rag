@@ -10,14 +10,15 @@
 | WS-путь в `medap-rag` | `VOICE_V2` | включён (`0` — откат) |
 | Живое соединение на сайте | — | берётся из `MEDAP_RAG_API_URL`; `MEDAP_VOICE_V2=0` выключает |
 | Адрес WS вручную (необязательно) | `MEDAP_VOICE_WS_URL` | пусто — из `MEDAP_RAG_API_URL` |
-| Распознавание | — (только Fal) | `fal-ai/whisper` на `IMAGE_API_KEY`; Groq убран 09.12.2026 |
-| Как звук уходит в Fal | — | быстрый маршрут первым: свой `/voice/audio/<key>.wav` (5 мин) с таймаутом 7 с; затем хранилище Fal (v3/gcs), затем data-URL; пустой ответ считается неудачей и переходит к следующему |
+| Распознавание | — (только Fal) | основная `fal-ai/wizper` (turbo), запасная `fal-ai/whisper`, на `IMAGE_API_KEY`; Groq убран 09.12.2026 |
+| Как звук уходит в Fal | — | напрямую в JSON как data URL: PCM16 сжимается в WebM/Opus, при сбое ffmpeg — WAV. Никакого Fal Storage и публичных ссылок. Один прямой POST на `https://fal.run/<модель>`, `language=ru`, `chunk_level=none` |
 | Ключ Fal (он же для картинок) | `IMAGE_API_KEY` | — |
+| Прогрев | — | при старте в фоне: 0,3 с аудио в `wizper` и короткая фраза в Inworld TTS, чтобы первая реплика не платила за холодный старт |
 | Поток ответа | — | `/v1/presentations/stream` (NDJSON): фразы озвучиваются по мере генерации |
-| Распознавание реплики | — | в обычном разговоре вся реплика уходит в Fal одним запросом; окна 10 с — только в экзамене для промежуточного текста; быстрый маршрут 7 с, запасной — 20 с |
+| Распознавание реплики | — | в обычном разговоре вся реплика уходит в Fal одним запросом; окна 10 с — только в экзамене для промежуточного текста; 12 с на модель и 15 с на весь ход |
 | Скорость диктора | команда `rate` 0,7–1,4 | меняется на ходу, хранится на устройстве |
 | Конец реплики | — | ПК/телефон: PTT/тап; hands-free 0,8 с, продолжение мысли склеивается 3 с; экзамен 4 с |
-| Синтез речи | `TTS_PROVIDER=inworld/silero`, `TTS_FALLBACK=silero` | `inworld` (Inworld TTS 1.5 на Fal, голоса ru: Svetlana/Elena/Dmitry/Nikolai). Silero **выключен**; без запаса при сбое Inworld ответ остаётся текстом. Клонирование голоса через Fal недоступно — только готовые голоса |
+| Синтез речи | `TTS_PROVIDER=inworld/silero`, `TTS_FALLBACK=silero` | `inworld` (Inworld TTS 1.5 на Fal, голоса ru: Svetlana/Elena/Dmitry/Nikolai). Первая длинная фраза режется на куски по 120 знаков и синтезируется параллельно — первый звук раньше. Silero **выключен**; без запаса при сбое Inworld ответ остаётся текстом |
 | Адрес сайта для `medap-rag` | `SLIDES_SITE_URL` | — |
 | Общий секрет | сайт: `MEDAP_RAG_SERVICE_TOKEN`, бот: `SERVICE_TOKEN` | должны совпадать |
 
@@ -43,7 +44,7 @@ WS-эндпоинт отвечает кодом 1013.
 
 | Симптом | Причина | Действие |
 |---|---|---|
-| «Не расслышал» на любой громкости, и с пробелом тоже | STT не принял звук: ключ, формат или таймаут | `/ready` → `voice.stt.selftest` (сервер), `voice.stt.recent` (`ok`/`late`/`empty`/`silence`/`error` с `bytes`, `chars`, `ms`), `voice.stt.error` (последняя причина) и лог `Fal STT`: свой адрес / v3 / gcs / data-url и что ответил Fal |
+| «Не расслышал» на любой громкости, и с пробелом тоже | STT не принял звук: ключ, формат или таймаут | `/ready` → `voice.stt.recent` (`ok`/`late`/`empty`/`silence`/`error` с `bytes`, `chars`, `ms`), `voice.stt.route_trace` (модель, data, мс) и `voice.stt.error`; в логе `Fal STT` видно формат data URL и ответ Fal |
 | Отвечает долго | Медленный маршрут Fal, STT или TTS | `/ready` → `voice.stt.route`/`route_ms` (какой маршрут сработал) и `voice.last_turn` (`stt_ms`, `first_audio_ms`, `total_ms`) |
 | `voice.tts` показывает `inworld+silero` | — | основной Inworld, при сбое говорит Silero; причина — в `primary.error` |
 | `voice.tts.provider = not_loaded` | Silero не загрузилась: нет `omegaconf`, нет весов или сети | `/ready` → `voice.tts.error`; в образе должен стоять `omegaconf` (см. `requirements.txt`); пересобрать бота |

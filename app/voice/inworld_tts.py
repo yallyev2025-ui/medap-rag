@@ -57,8 +57,16 @@ class InworldTts:
         return result
 
     async def warmup(self) -> bool:
-        # Модель живёт на стороне Fal: локально грузить нечего.
-        return True
+        # Модель живёт на стороне Fal: короткий запрос прогревает её до первой
+        # настоящей фразы. Ошибку не считаем фатальной.
+        if not self.enabled:
+            return False
+        try:
+            result = await self.synth("Привет", "baya", 1.0)
+            return result is not None
+        except Exception as exc:
+            logger.warning("Inworld TTS: прогрев не удался: %s", exc)
+            return False
 
     async def synth(self, text: str, voice: str, rate: float = 1.0, **_unused: object) -> TtsResult | None:
         import httpx
