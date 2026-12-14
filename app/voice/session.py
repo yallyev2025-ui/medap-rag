@@ -684,6 +684,14 @@ class VoiceSession:
             try:
                 text = await stream.finalize()
                 used_stream = bool(text.strip())
+                if used_stream and not stream.alive:
+                    # Соединение закрылось прямо во время Finalize: хвост мог
+                    # не дойти. Не рискуем — распознаем всю запись батчем.
+                    USAGE.stt(duration, keyterms=bool(stream.keyterms))
+                    broken = True
+                    text = ""
+                    used_stream = False
+                    record_probe("stream_broken", mode=self.mode, bytes=len(speech))
             except Exception as exc:
                 logger.warning("Deepgram STT: Finalize не удался: %s", exc)
                 record_probe("stream_finalize_error", mode=self.mode, error=str(exc)[:200])
@@ -779,8 +787,13 @@ class VoiceSession:
                         # реплику. Её ошибку не приписываем прошлому ходу.
                         if generation == self._generation:
                             # Это сбой распознавания, а не тихая речь:
-                            # «говорите ближе» здесь только путает.
-                            await self._send(protocol.error("stt_unavailable", "Распознавание речи сейчас недоступно. Попробуйте ещё раз через минуту.", retryable=True))
+                            # «говорите ближе» здесь только путает. Для
+                            # Deepgram показываем его понятную причину.
+                            if isinstance(exc, DeepgramError):
+                                message, retryable = exc.friendly, exc.retryable
+                            else:
+                                message, retryable = "Распознавание речи сейчас недоступно. Попробуйте ещё раз через минуту.", True
+                            await self._send(protocol.error("stt_unavailable", message, retryable=retryable))
                             await self._set_state("listening")
                         return
             # Успешный текст не выбрасываем, даже если человек уже начал новую
