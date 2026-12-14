@@ -7,7 +7,7 @@ FROM python:3.12-slim
 
 # - tesseract-ocr + rus/eng — распознавание текста со сканов учебников
 # - poppler-utils — pdf2image конвертирует страницы PDF в картинки (pdftoppm)
-# - ffmpeg — OGG/Opus ↔ PCM для голосовых сообщений и ответов Silero
+# - ffmpeg — OGG/Opus ↔ PCM для голосовых сообщений и ответов TTS
 # - curl — healthcheck контейнера
 # - libfontconfig1 — нужен skia-canvas (PDF презентаций в админке, «Стенд презентаций»)
 # Повторы при скачивании: DNS сборщика Timeweb периодически не отвечает, одна
@@ -64,21 +64,17 @@ SentenceTransformer('${EMBEDDING_MODEL_NAME}')" && exit 0; \
 # KEEP_TORCH_RERANKER=1 — положить большой реранкер в образ (запасной путь RERANKER_BACKEND=torch)
 RUN if [ "$KEEP_TORCH_RERANKER" = "1" ]; then python -c "from sentence_transformers import CrossEncoder; CrossEncoder('${RERANKER_MODEL_NAME}')"; fi
 
-# Голос v2: веса Silero (TTS + VAD) в образ, чтобы старт контейнера не зависел от
-# доступности github/models.silero.ai. Если сборщик не достучался — не валим деплой:
-# модель лениво скачается при первом обращении (VOICE_V2=1), а без неё будет OpenAI.
-ARG BUILD_SILERO=1
-ARG SILERO_MODEL_ID=v5_6_ru
-RUN if [ "$BUILD_SILERO" = "1" ]; then \
+# Голос v2: веса Silero VAD (детектор конца речи) в образ, чтобы старт контейнера
+# не зависел от доступности github/models.silero.ai. TTS — Inworld через Fal,
+# локальных весов синтеза нет. Если сборщик не достучался — не валим деплой:
+# VAD лениво скачается при первом обращении, до этого работает запасной детектор по энергии.
+ARG BUILD_SILERO_VAD=1
+RUN if [ "$BUILD_SILERO_VAD" = "1" ]; then \
         for attempt in 1 2 3; do \
-            python -c "\
-import torch; \
-m, _ = torch.hub.load('snakers4/silero-models', 'silero_tts', language='ru', speaker='${SILERO_MODEL_ID}', trust_repo=True); \
-m.apply_tts(text='Проверка ударений: анамнез, эмболия, тромбоцитопения.', speaker='eugene', sample_rate=24000, put_accent=True, put_yo=True); \
-torch.hub.load('snakers4/silero-vad', 'silero_vad', trust_repo=True)" && exit 0; \
-            echo "Silero: попытка $attempt не удалась"; sleep 15; \
+            python -c "import torch; torch.hub.load('snakers4/silero-vad', 'silero_vad', trust_repo=True)" && exit 0; \
+            echo "Silero VAD: попытка $attempt не удалась"; sleep 15; \
         done; \
-        echo "Silero не скачалась на сборке — загрузится при старте"; \
+        echo "Silero VAD не скачалась на сборке — загрузится при старте"; \
     fi
 
 # Реранкер int8/ONNX (RERANKER_BACKEND=onnx — теперь по умолчанию): скачать большую модель, сжать, подобрать порог (threshold.json рядом с моделью —

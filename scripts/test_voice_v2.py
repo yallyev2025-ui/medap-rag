@@ -10,7 +10,7 @@ from app.voice import emotions, selftest, stt, tts, vad
 from app.voice import store as st_mod
 from app.voice.call_link import sign_call_token, verify_call_token
 from app.voice.metrics import TurnMetrics, last_turn, record_probe, recent_probes
-from app.voice.text import ACCENT, prepare_for_silero, read_pressure, split_tts
+from app.voice.text import ACCENT, prepare_for_flux, read_pressure, split_tts
 
 checks = 0
 
@@ -22,14 +22,14 @@ def ok(cond: bool, what: str) -> None:
 
 
 # --- текст и ударения ---------------------------------------------------------
-spoken = prepare_for_silero("[[e:joy:0.7:warm:nod]] **Анамнез** и эмболия, АД 120/80 мм рт. ст.")
+spoken = prepare_for_flux("[[e:joy:0.7:warm:nod]] **Анамнез** и эмболия, АД 120/80 мм рт. ст.")
 ok("[[e:" not in spoken and "**" not in spoken, "метка эмоции и разметка вырезаны")
-ok(f"анамне{ACCENT}з" in prepare_for_silero("анамнез"), "словарное ударение поставлено")
+ok(f"анамне{ACCENT}з" in prepare_for_flux("анамнез"), "словарное ударение поставлено")
 ok(f"эмболи{ACCENT}я" in spoken, "ударение из старого словаря переведено в U+0301")
 ok("120 на 80" in spoken, "давление читается «на»")
 ok("2024/2025" == read_pressure("2024/2025"), "даты не трогаем")
 ok("10/20" == read_pressure("10/20"), "числа меньше 40 не трогаем")
-ok(prepare_for_silero("отёк") == "отёк", "«ё» не размечиваем")
+ok(prepare_for_flux("отёк") == "отёк", "«ё» не размечиваем")
 parts = split_tts("Доза 5 мг/кг внутрь. " * 30, limit=120)
 ok(all(len(p) <= 120 for p in parts), "фрагменты не длиннее лимита")
 ok(any("мг/кг" in p for p in parts), "дозировка не разорвана")
@@ -91,15 +91,17 @@ ok("max" in got, "долгая речь принудительно заверш�
 pcm = b"\x00\x10" * 2400
 ok(len(tts.resample_pcm16(pcm, 24000, 12000)) == len(pcm) // 2, "понижение частоты вдвое")
 ok(len(tts.concat_pcm16([pcm, pcm], sample_rate=24000)) < len(pcm) * 2, "кроссфейд не добавляет длину")
-ok(tts.SileroTts.name == "silero", "у Silero есть имя для /ready")
+from app.voice.inworld_tts import InworldTts  # noqa: E402
+
+ok(InworldTts.name == "inworld", "у Inworld есть имя для /ready")
 loud = b"\x00\x40" * 100
 ok(max(abs(int.from_bytes(loud[i:i + 2], "little", signed=True)) for i in range(0, len(loud), 2)) > 0, "подготовка сэмплов")
 cache = tts.LruCache(max_mb=1)
-item = tts.TtsResult(b"\x00" * 1000, "pcm16", 24000, 0.0, "silero")
+item = tts.TtsResult(b"\x00" * 1000, "pcm16", 24000, 0.0, "inworld")
 cache.put("a", item)
 ok(cache.get("a") is item and cache.hits == 1, "кэш попадает")
 for i in range(2000):
-    cache.put(f"k{i}", tts.TtsResult(b"\x00" * 1000, "pcm16", 24000, 0.0, "silero"))
+    cache.put(f"k{i}", tts.TtsResult(b"\x00" * 1000, "pcm16", 24000, 0.0, "inworld"))
 ok(cache.size_bytes <= 1024 * 1024, "кэш ограничен по памяти")
 
 # --- память сессии ------------------------------------------------------------

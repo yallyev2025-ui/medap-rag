@@ -119,8 +119,7 @@ def prepare_for_speech(text: str, *, stress: bool = False) -> str:
     return apply_stress(t) if stress else t
 
 
-# --- Silero TTS (этап 2): ударение комбинирующим знаком, а не «+» ---------------
-# Silero принимает ударение знаком U+0301 сразу после ударной гласной и «ё».
+# --- Словарные ударения комбинирующим знаком (U+0301), а не «+» ----------------
 # Свой словарь перекрывает авто-ударение там, где модель ошибается на медицинских
 # терминах: лучше отметить вручную, чем переозвучивать ответ.
 ACCENT = "\u0301"
@@ -312,7 +311,7 @@ def _acute_table(extra: dict[str, str] | None = None) -> dict[str, str]:
 
 
 def apply_stress_acute(text: str, extra: dict[str, str] | None = None) -> str:
-    """Ударение для Silero: U+0301 после ударной гласной. «ё» не трогаем — она ударная сама."""
+    """Ударение U+0301 после ударной гласной. «ё» не трогаем — она ударная сама."""
     table = _acute_table(extra)
 
     def repl(m: re.Match[str]) -> str:
@@ -327,11 +326,6 @@ def apply_stress_acute(text: str, extra: dict[str, str] | None = None) -> str:
         return word
 
     return re.sub(r"[А-Яа-яЁё]{4,}", repl, text)
-
-
-def prepare_for_silero(text: str) -> str:
-    """Полный путь для локального синтеза: без разметки и меток, с сокращениями и ударениями."""
-    return apply_stress_acute(expand_spoken(strip_markup(text)))
 
 
 def prepare_for_flux(text: str) -> str:

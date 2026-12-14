@@ -42,7 +42,7 @@ app = FastAPI(title="MedAP Student AI")
 app.include_router(v1_router)
 app.include_router(admin_router)
 # Голосовой режим v2 (план docs/voice): WS живёт в этом же процессе, чтобы модель
-# Silero и эмбеддер не дублировались в памяти. При VOICE_V2=0 эндпоинт закрывается.
+# Silero VAD и эмбеддер не дублировались в памяти. При VOICE_V2=0 эндпоинт закрывается.
 from app.voice import ws as voice_ws  # noqa: E402
 
 app.include_router(voice_ws.router)

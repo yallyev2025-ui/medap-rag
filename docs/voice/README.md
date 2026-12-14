@@ -1,8 +1,8 @@
 # Голосовой режим v2
 
 Непрерывный голосовой разговор вместо записи кусками: PCM-поток, серверный VAD,
-потоковое распознавание Deepgram `nova-3-medical`, потоковый синтез Deepgram Flux
-TTS, эмоции и персонажи. Старого HTTP-звонка (`MediaRecorder` →
+потоковое распознавание Deepgram `nova-3-medical`, синтез Inworld TTS 1.5 Max
+через Fal (русские голоса), эмоции и персонажи. Старого HTTP-звонка (`MediaRecorder` →
 `/api/call/hear`) больше нет: при сбое клиент показывает повтор, а не другой
 формат.
 
@@ -19,7 +19,7 @@ TTS, эмоции и персонажи. Старого HTTP-звонка (`Medi
             └─ существующая логика диалога/экзамена/оценки (Next)
       ← NDJSON: say / heard / exam / done
       ├─ эмоции [[e:…]] → событие emotion
-      ├─ Flux TTS /v2/speak: Speak + Flush на фрагмент → binary PCM16
+      ├─ Inworld TTS (Fal): POST fal-ai/inworld-tts на фрагмент → PCM16 24 кГц
       └─ сбой озвучки → ответ остаётся текстом, без смены провайдера
   ← Web Audio планировщик (turnId, отмена, без щелей, потоковые блоки ~100 мс)
 ```
@@ -34,23 +34,24 @@ TTS, эмоции и персонажи. Старого HTTP-звонка (`Medi
 | 0. Предпосылки | флаги, конфиг, `docs/voice/decisions.md`; живые замеры — за владельцем |
 | 1. Транспорт | `app/voice/{ws,session,vad,store,protocol,metrics}.py`, клиент `audio-engine/mic/voice-client/protocol` |
 | 2. STT | `app/voice/deepgram_stt.py`: streaming + REST, keyterms, Finalize, KeepAlive, без автоматического отката |
-| 3. TTS | `app/voice/deepgram_tts.py`: `/v2/speak`, Speak/Flush/Interrupt, PCM16 24 кГц, кэш коротких фраз |
+| 3. TTS | `app/voice/inworld_tts.py`: `fal-ai/inworld-tts` (Inworld 1.5 Max), постоянный HTTP-клиент, PCM16 24 кГц, кэш, параллельный синтез фраз |
 | 4. Учёт | `app/voice/usage.py`, `app/voice/balance.py`: секунды, знаки, ошибки, остаток кредита |
-| 5. Эмоции/персонажи | `app/voice/emotions.py`, `apps/web/src/lib/call/personas.ts`; голоса Flux по персонажам |
-| 6. Экзамен и Telegram | пауза 3 с, реплика до 10 минут; бот — Deepgram STT + Flux TTS OGG/Opus |
+| 5. Эмоции/персонажи | `app/voice/emotions.py`, `apps/web/src/lib/call/personas.ts`; голоса Inworld по персонажам |
+| 6. Экзамен и Telegram | пауза 3 с, реплика до 10 минут; бот — Deepgram STT + Inworld TTS OGG/Opus |
 | 7. Замеры и выкатка | `scripts/voice_load.py`, `load-report.md`, `runbook.md` |
 
-Бот (`bot/voice_reply.py`) использует тот же движок: Deepgram STT и Flux TTS
-(OGG/Opus через `ffmpeg`). OpenAI/Groq/Inworld/Silero в активном голосе не
-используются.
+Бот (`bot/voice_reply.py`) использует тот же движок: Deepgram STT и Inworld TTS
+через Fal (OGG/Opus через `ffmpeg`). OpenAI/Groq/Silero TTS в активном голосе не
+используются; Silero VAD остаётся детектором конца реплики.
 
 ## Включение
 
 Новых адресов вписывать не нужно.
 
 1. На `medap-rag`:
-   - `DEEPGRAM_API_KEY` (единственный обязательный ключ речи)
-   - `STT_PROVIDER=deepgram`, `TTS_PROVIDER=deepgram` (значения по умолчанию)
+   - `DEEPGRAM_API_KEY` — распознавание (Deepgram)
+   - `IMAGE_API_KEY` — ключ Fal для синтеза (Inworld TTS) и картинок
+   - `STT_PROVIDER=deepgram` (значение по умолчанию)
    - при желании `DEEPGRAM_PROJECT_ID` — для остатка кредита в `/ready`
    - `SLIDES_SITE_URL` и `SERVICE_TOKEN` — как раньше
    - `VOICE_V2=1` (`0` — аварийное отключение)
@@ -59,9 +60,9 @@ TTS, эмоции и персонажи. Старого HTTP-звонка (`Medi
    - `MEDAP_VOICE_V2=0` — только аварийный выключатель
 3. Проверить, что `wss://…/voice/ws` открывается снаружи (прокси/сертификат).
 
-Откат: `STT_PROVIDER=fal`, `TTS_PROVIDER=inworld|silero` и перезапуск
-`medap-rag` (старый код остался). Полное отключение — `MEDAP_VOICE_V2=0` на
-сайте и/или `VOICE_V2=0` на сервере.
+Синтез жёстко задан в коде (Inworld через Fal), переменных выбора TTS нет.
+Откат распознавания: `STT_PROVIDER=fal` и перезапуск `medap-rag`. Полное
+отключение — `MEDAP_VOICE_V2=0` на сайте и/или `VOICE_V2=0` на сервере.
 
 ## Ограничения этой итерации
 

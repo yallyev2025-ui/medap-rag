@@ -1,4 +1,4 @@
-"""Учёт расхода Deepgram: секунды распознавания, знаки синтеза, ошибки, баланс.
+"""Учёт расхода речи: секунды распознавания (Deepgram), знаки синтеза (Inworld/Fal), ошибки, баланс Deepgram.
 
 Зачем: жёсткого дневного стоп-крана у Deepgram нет (решение владельца 14.12.2026 —
 не ставить), поэтому расход надо хотя бы видеть цифрами: в `/ready`, в конце
@@ -79,7 +79,7 @@ class Usage:
             self._roll()
             stt_usd = self.stt_seconds / 60 * vc.DEEPGRAM_STT_USD_PER_MINUTE
             keyterm_usd = self.keyterm_seconds / 60 * vc.DEEPGRAM_KEYTERM_USD_PER_MINUTE
-            tts_usd = self.tts_chars / 1000 * vc.DEEPGRAM_TTS_USD_PER_1K_CHARS
+            tts_usd = self.tts_chars / 1000 * vc.INWORLD_TTS_USD_PER_1K_CHARS
             result: dict[str, object] = {
                 "day": self.day,
                 "stt_seconds": round(self.stt_seconds, 1),

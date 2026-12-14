@@ -146,15 +146,10 @@ class Settings(BaseSettings):
     # --- Speech-to-Text: Deepgram nova-3-medical (app/voice). Старые модели
     # оставлены только для ручного отката; автоматического переключения нет.
     WHISPER_MODEL: str = "whisper-1"
-    # --- Синтез речи: по умолчанию Deepgram Flux TTS (русские голоса).
-    # `TTS_PROVIDER` оставлен для совместимости `/voice/voices` и аварийного
-    # отката: silero | inworld | deepgram | auto.
-    TTS_PROVIDER: str = "deepgram"
-    # Явный запасной голос (silero) — только для ручного отката; по умолчанию
-    # выключен, чтобы второй платный провайдер не включался сам.
-    TTS_FALLBACK: str = ""
+    # --- Синтез речи в голосе v2 — только Inworld через Fal (жёстко в коде,
+    # без переменных окружения). Поля ниже нужны старому OpenAI-пути и сайту.
     TTS_MODEL: str = "v5_6_ru"
-    # Голос по умолчанию — в терминах Silero (старые OpenAI-имена переводятся в app/voice/tts.py)
+    # Голос по умолчанию для старого пути/сайта (в голосе v2 переводится в голос Inworld)
     TTS_DEFAULT_VOICE: str = "nova"
     # Цена OpenAI tts-1: $15 за миллион знаков (версионируется вместе с PRICING_VERSION)
     TTS_USD_PER_1M_CHARS: float = 15.0
@@ -175,9 +170,8 @@ class Settings(BaseSettings):
     # без выката кода; автоматического переключения при ошибке нет.
     STT_PROVIDER: str = "deepgram"
     STT_FALLBACK_ENABLED: bool = False
-    TTS_FALLBACK_ENABLED: bool = False
     GROQ_API_KEY: str = ""
-    # --- Deepgram: единственный провайдер речи (решение владельца 14.12.2026) ---
+    # --- Deepgram: распознавание речи (STT); синтез — Inworld через Fal ---
     # Ключ только на сервере (NL), в клиент и репозиторий не попадает.
     DEEPGRAM_API_KEY: str = ""
     # EU-регион: тот же контур, что сервер; не гоняем голос через США.

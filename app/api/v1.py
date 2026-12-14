@@ -611,7 +611,7 @@ _speech_cache: dict[str, tuple[bytes, float]] = {}
 
 @router.get("/voice/voices")
 async def voice_voices() -> dict[str, Any]:
-    """Голоса, из которых выбирает студент. Имена прежние, звучит Deepgram Flux."""
+    """Голоса, из которых выбирает студент. Имена прежние, звучит Inworld TTS (Fal)."""
     from app.voice.tts import get_tts
 
     return {"voices": list(llm.TTS_VOICES), "default": settings.TTS_DEFAULT_VOICE, "provider": get_tts().name}
@@ -620,7 +620,7 @@ async def voice_voices() -> dict[str, Any]:
 @router.post("/voice/speak", response_model=SpeakResponse)
 async def voice_speak(payload: SpeakRequest, request: Request) -> SpeakResponse:
     """Озвучить текст ответа: разметка и ссылки убираются, сокращения раскрываются, длинное режется по абзацам.
-    Одинаковый текст с тем же голосом повторно не синтезируется (кэш). Звук — Deepgram Flux (WAV)."""
+    Одинаковый текст с тем же голосом повторно не синтезируется (кэш). Звук — Inworld TTS через Fal (WAV)."""
     import hashlib
 
     from app.voice.stt import wav_bytes
@@ -635,7 +635,7 @@ async def voice_speak(payload: SpeakRequest, request: Request) -> SpeakResponse:
         raise HTTPException(status_code=400, detail="Ответ слишком длинный для озвучки")
     voice = payload.voice if payload.voice in llm.TTS_VOICES else settings.TTS_DEFAULT_VOICE
     speed = min(max(payload.speed, 0.75), 1.5)
-    key = hashlib.sha256(f"deepgram|{voice}|{speed}|{spoken}".encode()).hexdigest()
+    key = hashlib.sha256(f"inworld|{voice}|{speed}|{spoken}".encode()).hexdigest()
     parts = split_for_speech(spoken, settings.TTS_MAX_CHARS)
     if key in _speech_cache:
         audio, usd = _speech_cache[key]

@@ -1,6 +1,6 @@
 # Голос v2: выкатка, откат и что делать при сбоях
 
-Дата: 14.12.2026. Короткая памятка для владельца и разработчика. Секретов
+Дата: 15.12.2026. Короткая памятка для владельца и разработчика. Секретов
 здесь нет — только имена переменных.
 
 ## Что включено и чем выключается
@@ -11,17 +11,19 @@
 | Живое соединение на сайте | — | берётся из `MEDAP_RAG_API_URL`; `MEDAP_VOICE_V2=0` выключает |
 | Адрес WS вручную (необязательно) | `MEDAP_VOICE_WS_URL` | пусто — из `MEDAP_RAG_API_URL` |
 | Распознавание | `STT_PROVIDER=deepgram` | Deepgram `nova-3-medical`, `language=multi`, потоковый WS |
-| Синтез | `TTS_PROVIDER=deepgram` | Deepgram Flux TTS, `/v2/speak`, PCM16 24 кГц |
-| Ключ Deepgram | `DEEPGRAM_API_KEY` | только на NL-сервере `medap-rag`; в сайт/клиент не попадает |
+| Синтез | — (жёстко в коде) | Inworld TTS 1.5 Max через Fal (`fal-ai/inworld-tts`), PCM16 24 кГц |
+| Ключ Deepgram (STT) | `DEEPGRAM_API_KEY` | только на NL-сервере `medap-rag`; в сайт/клиент не попадает |
+| Ключ Fal (TTS и картинки) | `IMAGE_API_KEY` | только на сервере `medap-rag`; тот же ключ для Inworld TTS |
 | EU-контур | `DEEPGRAM_REST_URL`, `DEEPGRAM_WS_URL` | `https://api.eu.deepgram.com`, `wss://api.eu.deepgram.com` |
 | Проект для баланса | `DEEPGRAM_PROJECT_ID` | нужен только для `/ready` → `voice.stt.usage.balance_usd` |
-| Автоматический откат | `STT_FALLBACK_ENABLED`, `TTS_FALLBACK_ENABLED` | `false`: второй провайдер не вызывается |
+| Автоматический откат | `STT_FALLBACK_ENABLED` | `false`: второй провайдер не вызывается; запасного TTS нет |
 | Адрес сайта для `medap-rag` | `SLIDES_SITE_URL` | — |
 | Общий секрет | сайт: `MEDAP_RAG_SERVICE_TOKEN`, бот: `SERVICE_TOKEN` | должны совпадать |
 
-**Один провайдер речи.** Deepgram — единственный активный STT/TTS. Старый код
-Fal/Inworld/Silero остаётся в репозитории только для ручного отката; сам он не
-включается.
+**Распознавание и синтез разделены.** Deepgram — единственный активный STT.
+Синтез — только Inworld TTS 1.5 Max через Fal; Silero TTS удалён полностью,
+Silero VAD (детектор конца реплики) остаётся. `TTS_PROVIDER`/`TTS_FALLBACK` не
+читаются.
 
 ## Схема запроса
 
@@ -36,7 +38,7 @@ Fal/Inworld/Silero остаётся в репозитории только дл�
       └─ POST <site>/api/call/turn (tts=off)
             └─ диалог/экзамен/оценка остаются в Next
       ← NDJSON: say / heard / exam / done
-      ├─ Flux TTS /v2/speak: Speak + Flush на смысловой фрагмент
+      ├─ Inworld TTS (Fal): fal-ai/inworld-tts на фразу; фразы параллельно
       └─ binary PCM16 24 кГц → Web Audio планировщик
 ```
 
@@ -48,15 +50,17 @@ Fal/Inworld/Silero остаётся в репозитории только дл�
   поднимается с 0,8 до 2,5 с (в экзамене — 3 с).
 - Keyterm Prompting получает только предмет/тему/вопрос текущего хода, до 90
   терминов и 300 слов. Весь словарь не отправляется.
-- TTS получает законченные фрагменты 80–120 знаков, не отдельные токены.
+- TTS получает законченные предложения (до 260 знаков), не отдельные токены.
+- Фразы синтезируются параллельно (до 4), звук играется с первой готовой;
+  повторные фразы берутся из кэша, HTTP-клиент до Fal постоянный (keep-alive).
 - Звук играется сразу, не дожидаясь `audio_end` всего ответа.
 
 ## Раскатка
 
-1. На `medap-rag` задать `DEEPGRAM_API_KEY`, при желании `DEEPGRAM_PROJECT_ID`.
+1. На `medap-rag` задать `DEEPGRAM_API_KEY` (STT) и `IMAGE_API_KEY` (Fal — TTS и картинки), при желании `DEEPGRAM_PROJECT_ID`.
 2. Выложить `medap-rag`; `/ready` должен показать:
    - `voice.stt.provider = deepgram`, `model = nova-3-medical`, `language = multi`;
-   - `voice.tts.provider = deepgram`;
+   - `voice.tts.provider = inworld`;
    - `voice.stt.usage.balance_usd` (если задан проект).
 3. Выложить сайт. Новый звонок включается сам при заданном `MEDAP_RAG_API_URL`.
 4. Проверить: приветствие, короткий вопрос, ответ 20–60 с с паузой, перебивание,
@@ -69,9 +73,7 @@ Fal/Inworld/Silero остаётся в репозитории только дл�
 Откат — смена env и перезапуск контейнера, без выката кода:
 
 - Вернуть старый STT: `STT_PROVIDER=fal`, ключ `IMAGE_API_KEY` уже есть.
-- Вернуть старый TTS: `TTS_PROVIDER=inworld` (ключ Fal) или `silero`.
-- Запасной голос включается только явно: `TTS_FALLBACK=silero`,
-  `TTS_FALLBACK_ENABLED=true`.
+- Синтез отдельной переменной не переключается: TTS — только Inworld через Fal.
 - Полностью выключить звонок: `VOICE_V2=0` на боте и/или
   `MEDAP_VOICE_V2=0` на сайте.
 
@@ -89,7 +91,7 @@ Fal/Inworld/Silero остаётся в репозитории только дл�
 | Отвечает долго | LLM/сеть, а не STT | `/ready` → `voice.last_turn` (`stt_ms`, `first_audio_ms`, `voice_start_ms`) |
 | Нет звука, текст есть | TTS отказ/таймаут | `/ready` → `voice.tts.error`, `voice.stt.usage.errors`; ответ остаётся текстом |
 | Обрыв WS | сеть/простой | клиент переподключается; история и экзамен восстанавливаются из снапшота |
-| `voice.tts.provider = off` | нет `DEEPGRAM_API_KEY` | задать ключ и перезапустить контейнер |
+| `voice.tts.provider = off` | нет `IMAGE_API_KEY` (Fal) | задать ключ Fal и перезапустить контейнер |
 | Расход растёт | длинные реплики/TTS | `voice.stt.usage`: `stt_seconds`, `tts_chars`, `estimated_usd` |
 
 ## Учёт денег
@@ -101,7 +103,7 @@ Fal/Inworld/Silero остаётся в репозитории только дл�
 - Автопополнение в кабинете Deepgram должно быть **выключено** — это настройка
   аккаунта, код её не меняет.
 - Ориентиры тарифов на 14.12.2026: STT ≈ $0,0077/мин, keyterm ≈ +$0,0013/мин,
-  Flux TTS ≈ $0,045/1000 знаков. Это оценка в `/ready`, а не счёт.
+  Inworld TTS на Fal ≈ $0,01/1000 знаков. Это оценка в `/ready`, а не счёт.
 
 ## Ограничения, которые надо помнить
 
@@ -110,5 +112,6 @@ Fal/Inworld/Silero остаётся в репозитории только дл�
 - **Живые устройства** (iPhone/Android/Telegram WebView) проверяет владелец.
 - **Качество на медицинских терминах** проверяется на живых записях; при
   ухудшении модель меняется одной константой `DEEPGRAM_STT_MODEL`.
-- **Старые провайдеры** не удалены: это путь отката, но одновременно они не
-  вызываются.
+- **Silero TTS удалён** (15.12.2026); Silero VAD остаётся для определения конца
+  реплики. Старый код Deepgram TTS и Fal STT лежит в репозитории для ручного отката
+  и в активном голосе не вызывается.

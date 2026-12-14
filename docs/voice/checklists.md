@@ -179,3 +179,21 @@
       реальные `stt_ms`/`first_audio_ms`/`voice_start_ms` — проверяет владелец.
 - [ ] Баланс и автопополнение в кабинете Deepgram — настройка аккаунта.
 - [ ] iPhone/Android/Telegram WebView — проверка на устройствах.
+
+---
+
+## 15.12.2026. TTS: Inworld через Fal, Silero TTS удалён
+
+- [x] Синтез переведён на `fal-ai/inworld-tts` (Inworld TTS 1.5 Max), ключ Fal
+      `IMAGE_API_KEY`; `TTS_PROVIDER`/`TTS_FALLBACK*` удалены из конфига и env.
+- [x] Silero TTS удалён полностью; Silero VAD оставлен (конец реплики).
+- [x] Задержки: постоянный HTTP-клиент (keep-alive), кэш фраз, параллельный
+      синтез (до 4), WAV в отдельном потоке, прогрев Inworld при старте.
+- [x] Голоса персонажей и старые имена (`nova`, `onyx`, Silero) переведены в
+      русские голоса Inworld.
+- [x] Docker: предзагрузка только Silero VAD; `omegaconf` убран из requirements.
+- [x] Тесты: `test_inworld_tts` 36, `test_voice_v2` 50, `test_deepgram` 59,
+      `test_voice_text` 15, `py_compile`.
+- [ ] Живая проверка на сервере: ключ Fal, `IMAGE_API_KEY`, скорость первого
+      звука и качество на медицинских терминах — проверяет владелец.
+

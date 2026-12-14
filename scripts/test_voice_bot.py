@@ -192,7 +192,7 @@ async def main() -> None:
     await q.cmd_voice(m5, free, c5)
     ok(c5["count"] is False and "подписчиков" in m5.sent[0][0], "/voice бесплатному — отказ")
 
-    # озвучка: опасные теги и разметка убираются до синтеза, звук — Silero → OGG
+    # озвучка: опасные теги и разметка убираются до синтеза, звук — Inworld → OGG
     from bot import voice_reply
 
     calls: list[tuple] = []
@@ -215,7 +215,7 @@ async def main() -> None:
     m6 = FakeMessage(text="x")
     res = await voice_reply.speak_to(m6, "<b>Воспаление</b> — реакция [1], см. https://x.ru", "echo")
     ok(res and m6.voices == 1 and calls[0][0].startswith("Воспаление"), "теги и ссылки убраны, отправлено голосовым")
-    ok(calls[0][1] == "echo", "голос передан в Silero")
+    ok(calls[0][1] == "echo", "голос передан в TTS")
 
     fail["on"] = True
     m7 = FakeMessage(text="x")

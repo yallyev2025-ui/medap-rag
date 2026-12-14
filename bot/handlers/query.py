@@ -304,7 +304,7 @@ async def handle_voice_question(message: Message, db_user: User, usage_ctx: dict
         usage_ctx["count"] = False
         return
     await message.answer(f"🎤 Вы спросили: {question}")
-    # Тот же алгоритм, что в «Звонке»: ответ текстом и голосом Silero.
+    # Тот же алгоритм, что в «Звонке»: ответ текстом и голосом Inworld (Fal).
     await answer_question(message, db_user, usage_ctx, question, voice_reply=True)
 
 
