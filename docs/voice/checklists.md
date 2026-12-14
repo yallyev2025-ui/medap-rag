@@ -172,8 +172,8 @@
 - [x] Учёт секунд/знаков/ошибок и остаток кредита в `/ready`.
 - [x] Автоматический откат выключен: `STT_FALLBACK_ENABLED=false`,
       `TTS_FALLBACK_ENABLED=false`; откат — только env.
-- [x] Тесты: `scripts/test_deepgram.py` (59 проверок), `test_voice_v2` 49,
-      `test_fal_stt` 29, `test_inworld_tts` 15, `test_voice_text` 11.
+- [x] Тесты: `scripts/test_deepgram.py` (59 проверок), `test_voice_v2` 50,
+      `test_fal_stt` 29, `test_inworld_tts` 15, `test_voice_text` 15.
 - [x] Сайт: typecheck, eslint, тесты `audio-engine`/`voice-v2` — зелёные.
 - [ ] Живой звонок с ключом: качество на русских медицинских терминах,
       реальные `stt_ms`/`first_audio_ms`/`voice_start_ms` — проверяет владелец.

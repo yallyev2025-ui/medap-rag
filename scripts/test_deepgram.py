@@ -448,10 +448,10 @@ async def test_session_say() -> None:
     ok(len(session.ws.binary) == len(said) * 2, "PCM уходит сразу, без ожидания всего ответа")
     ok("first_audio" in metrics.marks, "метрика первого звука записана")
 
-    quick = FakeLive()
-    session_q = make_session(quick)
+    whole = FakeLive()
+    session_q = make_session(whole)
     await session_q._say({"text": "Один два три четыре пять шесть семь восемь."}, 1, 0, TurnMetrics("s", 1, "talk"), [])
-    ok(quick.texts and quick.texts[0] == "Один два три четыре пять шесть", "первые 6 слов уходят в озвучку отдельным фрагментом")
+    ok(whole.texts == ["Один два три четыре пять шесть семь восемь."], "предложение уходит в TTS целиком, без деления по 5 словам")
 
     broken = FakeLive(fail_first=True)
     session2 = make_session(broken)

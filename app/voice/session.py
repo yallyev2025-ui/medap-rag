@@ -1102,13 +1102,10 @@ class VoiceSession:
         # Первый звук должен появиться как можно раньше. В потоковом режиме
         # фрагмент уходит в Deepgram сразу и не ждёт остальных. Батч-синтез
         # (откат/локальный голос) по-прежнему готовит куски параллельно.
+        # Режем по предложениям/абзацам, а не по 5 слов: мелкие куски
+        # сбрасывали интонацию и давали паузы между словами. Внутри одного
+        # предложения до 260 знаков TTS получает целый фрагмент.
         chunks = [chunk for chunk in (split_tts(clean, limit=vc.TTS_CHUNK_CHARS) or [clean]) if chunk]
-        # Первые 5–6 слов ответа — отдельный первый фрагмент: звук должен
-        # начаться сразу, не дожидаясь конца длинного предложения.
-        if not said and chunks:
-            head_words = chunks[0].split()
-            if len(head_words) > 6:
-                chunks = [" ".join(head_words[:6]), " ".join(head_words[6:]), *chunks[1:]]
         live = await self._live_tts()
         retry_live = True
         sem = asyncio.Semaphore(3)

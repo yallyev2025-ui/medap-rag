@@ -25,7 +25,7 @@ from typing import Any, AsyncIterator
 from urllib.parse import urlencode
 
 from app.voice import config as vc
-from app.voice.text import prepare_for_speech, split_for_speech
+from app.voice.text import prepare_for_flux, split_for_speech
 from app.voice.tts import LruCache, TtsResult
 from app.voice.usage import USAGE
 
@@ -138,7 +138,7 @@ class DeepgramLiveTts:
 
     async def speak(self, text: str) -> AsyncIterator[bytes]:
         """Отправить фрагмент и отдавать PCM16, пока сервер не закончит ход."""
-        chunk = " ".join(prepare_for_speech(text).split())
+        chunk = " ".join(prepare_for_flux(text).split())
         if not chunk:
             return
         await self.connect()
@@ -298,7 +298,7 @@ class DeepgramTts:
     async def synth(self, text: str, voice: str, rate: float = 1.0, **_unused: object) -> TtsResult | None:
         if not self.enabled:
             return None
-        spoken = " ".join(prepare_for_speech(text).split())
+        spoken = " ".join(prepare_for_flux(text).split())
         if not spoken:
             return None
         model = voice_model(voice)
