@@ -71,6 +71,7 @@ ok(selftest.status()["status"] == "pending", "самопроверка ждёт 
 ok(vc.ENDPOINT_TALK_MS == 800, "в разговоре конец реплики ждёт 0,8 с")
 ok(2500 <= vc.ENDPOINT_EXAM_MS <= 3000, "в экзамене пауза 2,5–3 с — студент думает")
 ok(vc.CONTINUATION_WINDOW_SECONDS >= 3.0, "продолжение мысли склеивается с запасом")
+ok(vc.ENDPOINT_LONG_PAUSE_MS >= 2500 and vc.ENDPOINT_LONG_AFTER_MS <= 8000, "долгий ответ не режется паузой 2–3 с")
 
 # --- endpointing --------------------------------------------------------------
 ep = vad.Endpointer(end_silence_ms=1000, min_speech_ms=250, max_speech_ms=30000)

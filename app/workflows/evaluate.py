@@ -201,14 +201,14 @@ async def evaluate_oral(
     try:
         from app.voice.bot_audio import transcribe_any
 
-        transcript = await transcribe_any(audio_bytes)
+        transcript = await transcribe_any(audio_bytes, hint=" ".join(x for x in (subject or "", question) if x))
     except llm.LLMError:
         logger.exception("Oral evaluation: STT недоступен")
         result = _empty_result("Не удалось распознать голосовой ответ — перезапиши, пожалуйста.")
         result.transcript = None
         return result
     except Exception:
-        logger.exception("Oral evaluation: STT (Fal) недоступен")
+        logger.exception("Oral evaluation: STT (Deepgram) недоступен")
         result = _empty_result("Не удалось распознать голосовой ответ — перезапиши, пожалуйста.")
         result.transcript = None
         return result

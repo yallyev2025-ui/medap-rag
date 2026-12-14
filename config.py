@@ -143,14 +143,19 @@ class Settings(BaseSettings):
     # {"GROUNDED_QA": "openai", "VISION_EXTRACT": "deepseek"}.
     TASK_MODEL_MAP_OVERRIDES: str = ""
 
-    # --- Speech-to-Text: Groq whisper-large-v3-turbo (app/voice). OpenAI Whisper больше не используется.
+    # --- Speech-to-Text: Deepgram nova-3-medical (app/voice). Старые модели
+    # оставлены только для ручного отката; автоматического переключения нет.
     WHISPER_MODEL: str = "whisper-1"
-    # --- Синтез речи (MedAP, этап 5): Silero локально. TTS_PROVIDER оставлен для совместимости
-    # ответа /voice/voices; фактический движок — SileroTts.
-    TTS_PROVIDER: str = "silero"
+    # --- Синтез речи: по умолчанию Deepgram Flux TTS (русские голоса).
+    # `TTS_PROVIDER` оставлен для совместимости `/voice/voices` и аварийного
+    # отката: silero | inworld | deepgram | auto.
+    TTS_PROVIDER: str = "deepgram"
+    # Явный запасной голос (silero) — только для ручного отката; по умолчанию
+    # выключен, чтобы второй платный провайдер не включался сам.
+    TTS_FALLBACK: str = ""
     TTS_MODEL: str = "v5_6_ru"
     # Голос по умолчанию — в терминах Silero (старые OpenAI-имена переводятся в app/voice/tts.py)
-    TTS_DEFAULT_VOICE: str = "baya"
+    TTS_DEFAULT_VOICE: str = "nova"
     # Цена OpenAI tts-1: $15 за миллион знаков (версионируется вместе с PRICING_VERSION)
     TTS_USD_PER_1M_CHARS: float = 15.0
     # Знаков на один запрос озвучки: длиннее — режется по абзацам и озвучивается частями
@@ -158,18 +163,31 @@ class Settings(BaseSettings):
     TTS_CACHE_ITEMS: int = 64
 
     # --- Голосовой режим v2 (план docs/voice) ---------------------------------
-    # Главный выключатель: True — новый путь (WS + VAD + Groq + Silero), False — прежний
-    # HTTP-путь (MediaRecorder → /api/call/hear → /api/call/turn). Старый путь остаётся
-    # рабочим всегда: это и есть откат, для него не нужен деплой.
+    # Главный выключатель: True — новый путь (WS + VAD + Deepgram), False —
+    # эндпоинт закрывается понятным отказом; старого HTTP-звонка больше нет.
     # Всё остальное (модели, таймауты, пороги, лимиты) — константы в app/voice/config.py.
     # Голос v2 включён по умолчанию: эндпоинт всё равно требует подписанный токен.
     # Аварийный выключатель — VOICE_V2=0.
     VOICE_V2: bool = True
-    # Ключ Groq: только на сервере. Пусто — распознавание идёт прежним OpenAI Whisper.
-    # Распознавание: auto — Fal, если есть IMAGE_API_KEY, иначе Groq.
-    # Явно: STT_PROVIDER=fal | groq.
-    STT_PROVIDER: str = "auto"
+    # Ключи распознавания — только на сервере.
+    # Распознавание: auto — Deepgram, если есть DEEPGRAM_API_KEY, иначе Fal.
+    # Явно: STT_PROVIDER=deepgram | fal. Откат на живой Fal — смена env,
+    # без выката кода; автоматического переключения при ошибке нет.
+    STT_PROVIDER: str = "deepgram"
+    STT_FALLBACK_ENABLED: bool = False
+    TTS_FALLBACK_ENABLED: bool = False
     GROQ_API_KEY: str = ""
+    # --- Deepgram: единственный провайдер речи (решение владельца 14.12.2026) ---
+    # Ключ только на сервере (NL), в клиент и репозиторий не попадает.
+    DEEPGRAM_API_KEY: str = ""
+    # EU-регион: тот же контур, что сервер; не гоняем голос через США.
+    DEEPGRAM_REST_URL: str = "https://api.eu.deepgram.com"
+    DEEPGRAM_WS_URL: str = "wss://api.eu.deepgram.com"
+    # Проект нужен только для чтения баланса (`/v1/projects/{id}/balances`).
+    DEEPGRAM_PROJECT_ID: str = ""
+    # Как часто проверять баланс для предупреждения в /ready. Жёсткого стоп-крана
+    # нет (решение владельца): при нулевом балансе провайдер сам ответит 402.
+    DEEPGRAM_BALANCE_CHECK_MINUTES: int = 60
 
     # МБ — устный ответ короткий, а тарификация у Whisper по минутам аудио, а не
     # по МБ файла, поэтому лимит на размер защищает не от лишних денег, а от

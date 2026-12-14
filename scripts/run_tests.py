@@ -40,6 +40,7 @@ SCRIPT_MODULES = [
     "scripts.test_waiting_content",
     "scripts.test_voice_text",
     "scripts.test_voice_v2",
+    "scripts.test_deepgram",
     "scripts.test_fal_stt",
     "scripts.test_inworld_tts",
     "scripts.test_voice_bot",

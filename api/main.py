@@ -49,31 +49,22 @@ app.include_router(voice_ws.router)
 
 
 async def _voice_keep_warm() -> None:
-    """Держим wizper и TTS тёплыми между звонками: холодный старт съедает секунды."""
-    from app.voice.fal_stt import make_stt
-    from app.voice.tts import get_tts
+    """Deepgram — облако: греть модели не нужно, но раз в час смотрим остаток кредита."""
+    from config import settings
+    from app.voice.balance import refresh_balance
 
+    minutes = max(5, int(settings.DEEPGRAM_BALANCE_CHECK_MINUTES or 60))
     while True:
-        await asyncio.sleep(90)
-        try:
-            await make_stt().warmup()
-        except Exception as exc:
-            logger.warning("Прогрев STT не удался: %s", exc)
-        try:
-            await get_tts().warmup()
-        except Exception as exc:
-            logger.warning("Прогрев TTS не удался: %s", exc)
+        await refresh_balance()
+        await asyncio.sleep(minutes * 60)
 
 
 @app.on_event("startup")
 async def _voice_v2_warmup() -> None:
     # Прогрев в фоне: не задерживает старт бота и healthcheck.
     asyncio.create_task(voice_ws.warmup())
-    # Лёгкий прогрев STT: 0,3 с аудио в wizper, чтобы модель проснулась до
-    # первой фразы человека. Результат не важен, ошибка не валит процесс.
-    from app.voice.fal_stt import make_stt
-
-    asyncio.create_task(make_stt().warmup())
+    # Прогрев Deepgram не нужен (облако); сразу проверяем баланс и ставим
+    # периодическую проверку. Ошибка не валит процесс.
     asyncio.create_task(_voice_keep_warm())
 
 # Лимит на размер тела запроса ДО парсинга в модель (батч 14, app/security/body_size.py) —

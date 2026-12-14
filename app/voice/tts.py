@@ -1,12 +1,13 @@
-"""Локальный синтез речи Silero (этап 2). Без платного OpenAI.
+"""Синтез речи: Deepgram Flux TTS основной, Silero — только ручной откат.
 
-Почему локально: Silero на CPU стоит ≈ 0 за символ, а `tts-1` — $15 за миллион знаков.
-Владелец 07.12.2026: OpenAI в голосе больше не используем — он заметно дороже.
-Поэтому при сбое Silero ответ уходит текстом: разговор не рвётся, но и счёт не растёт.
+Основной путь — `app/voice/deepgram_tts.py`: потоковый `/v2/speak`, русские
+голоса, PCM16 24 кГц. Этот модуль оставляет выбор провайдера, кэш, локальный
+Silero и общую цепочку `TtsChain`: если Deepgram не ответил, ответ остаётся
+текстом, а не уходит второму платному сервису. Silero включается только явно
+(`TTS_PROVIDER=silero` или `TTS_FALLBACK=silero` + `TTS_FALLBACK_ENABLED=true`).
 
-Текст приходит уже очищенным от разметки и меток эмоций, с раскрытыми сокращениями
-и ударениями (`prepare_for_silero`). Фрагменты режутся по 20–300 знаков, между ними
-кроссфейд 5 мс, чтобы не было щелчков.
+Текст приходит уже очищенным от разметки и меток эмоций, с раскрытыми
+сокращениями. Для Deepgram ударения не нужны; для Silero — `prepare_for_silero`.
 """
 
 from __future__ import annotations
@@ -326,19 +327,32 @@ class SileroTts:
 
 
 class TtsChain:
-    """Основной синтез (Inworld) и необязательный запасной (Silero).
+    """Основной синтез (Deepgram Flux TTS) и необязательный запасной.
 
-    По умолчанию запасного нет: если Inworld не ответил, ответ остаётся
-    текстом. Silero подключается только флагом `TTS_FALLBACK=silero`.
+    По умолчанию запасного нет: если Deepgram не ответил, ответ остаётся
+    текстом. Старый синтез подключается только явным `TTS_FALLBACK`, чтобы
+    «на всякий случай» не было второго платного провайдера.
     """
 
     def __init__(self, primary: object | None, fallback: object | None) -> None:
         self.primary = primary
         self.fallback = fallback
 
+    def live(self, voice: str, rate: float = 1.0):
+        """Потоковый канал основного провайдера. `None` — только обычный `synth`."""
+        factory = getattr(self.primary, "open_live", None)
+        if callable(factory):
+            return factory(voice, rate)
+        return None
+
     @property
     def enabled(self) -> bool:
         return self.primary is not None or bool(getattr(self.fallback, "enabled", False))
+
+    @property
+    def sample_rate(self) -> int:
+        provider = self.primary if self.primary is not None else self.fallback
+        return int(getattr(provider, "sample_rate", vc.DEEPGRAM_TTS_SAMPLE_RATE) or vc.DEEPGRAM_TTS_SAMPLE_RATE)
 
     @property
     def name(self) -> str:
@@ -384,21 +398,22 @@ _singleton_lock = threading.Lock()
 
 
 def get_tts():
-    """Один экземпляр на процесс: WS-звонок и Telegram-бот делят модели и кэш.
+    """Один экземпляр на процесс: WS-звонок, Telegram-бот и сайт делят кэш.
 
-    По умолчанию — только Inworld через Fal. Silero выключен решением владельца:
-    он не создаётся и не грузится. Если нужен запасной голос, его включает
-    отдельный флаг `TTS_FALLBACK=silero`; `TTS_PROVIDER=silero` оставляет
-    только локальный синтез.
+    По умолчанию — Deepgram Flux TTS (русские голоса). `TTS_PROVIDER=silero`
+    оставляет только локальный синтез, `TTS_PROVIDER=inworld` — прежний Fal.
+    Запасной голос включается только явным `TTS_FALLBACK=silero`.
     """
     global _singleton
     if _singleton is None:
         with _singleton_lock:
             if _singleton is None:
-                provider = (os.getenv("TTS_PROVIDER") or "inworld").strip().lower()
-                fallback_on = (os.getenv("TTS_FALLBACK") or "").strip().lower() in {"1", "silero", "true", "yes"}
+                from config import settings
+
+                provider = (settings.TTS_PROVIDER or "deepgram").strip().lower()
+                fallback_on = (settings.TTS_FALLBACK or "").strip().lower() in {"1", "silero", "true", "yes"} and bool(settings.TTS_FALLBACK_ENABLED)
                 silero = None
-                if provider == "silero" or fallback_on:
+                if fallback_on or provider == "silero":
                     silero = SileroTts(
                         model_id=vc.SILERO_MODEL_ID,
                         fallback_model_id=vc.SILERO_FALLBACK_MODEL_ID,
@@ -412,10 +427,23 @@ def get_tts():
                         enabled=True,
                     )
                 primary = None
-                if provider != "silero":
+                if provider in {"deepgram", "auto"}:
                     try:
-                        from config import settings
+                        if settings.DEEPGRAM_API_KEY:
+                            from app.voice.deepgram_tts import DeepgramTts
 
+                            primary = DeepgramTts(settings.DEEPGRAM_API_KEY, ws_url=settings.DEEPGRAM_WS_URL, sample_rate=vc.DEEPGRAM_TTS_SAMPLE_RATE)
+                        elif provider == "auto" and settings.IMAGE_API_KEY:
+                            # Временный auto-режим: ключа Deepgram нет, остался Fal.
+                            from app.voice.inworld_tts import InworldTts
+
+                            primary = InworldTts(settings.IMAGE_API_KEY, vc.FAL_BASE_URL, vc.INWORLD_TTS_MODEL, vc.INWORLD_TTS_TIMEOUT)
+                    except Exception as exc:
+                        logger.warning("Основной TTS не подключился: %s", exc)
+                elif provider == "inworld":
+                    # Ручной откат: явно выбран прежний голос, даже если ключ
+                    # Deepgram ещё лежит в env.
+                    try:
                         if settings.IMAGE_API_KEY:
                             from app.voice.inworld_tts import InworldTts
 

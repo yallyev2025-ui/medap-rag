@@ -31,6 +31,62 @@ PTT_WINDOW_OVERLAP_SECONDS = 0.3
 # отбрасываться.
 STT_SILENCE_THRESHOLD = 0.006
 
+# --- Deepgram (единственный провайдер речи, 14.12.2026) ----------------------
+# Основная модель — nova-3-medical: медицинская специализация и русский язык
+# через `language=multi`. Если качество на живых записях окажется хуже, модель
+# меняется одной переменной окружения, без правки кода.
+DEEPGRAM_STT_MODEL = "nova-3-medical"
+DEEPGRAM_STT_LANGUAGE = "multi"
+DEEPGRAM_REST_URL = "https://api.eu.deepgram.com"
+DEEPGRAM_WS_URL = "wss://api.eu.deepgram.com"
+# Секунды и деньги — только для `/ready`; тарифы Deepgram на 14.12.2026.
+DEEPGRAM_STT_USD_PER_MINUTE = 0.0077
+DEEPGRAM_KEYTERM_USD_PER_MINUTE = 0.0013
+DEEPGRAM_TTS_USD_PER_1K_CHARS = 0.045
+# Сколько ждём финальный текст после Finalize. 1,5 с — потолок: лучше отдать
+# уже подтверждённые сегменты, чем держать студента.
+DEEPGRAM_STT_FINALIZE_MS = 1500
+# Тишина после последнего финального сегмента: добираем хвост, но не ждём зря.
+DEEPGRAM_STT_FINAL_QUIET_MS = 250
+# Подсказка модели, где пауза. Конец реплики решает локальный VAD.
+DEEPGRAM_STT_ENDPOINTING_MS = 300
+# Deepgram закрывает простой; KeepAlive дешевле переподключения.
+DEEPGRAM_STT_KEEPALIVE_S = 5.0
+DEEPGRAM_STT_TIMEOUT = 20.0
+# Батч-фолбэк может получить всю длинную реплику (до 10 минут в экзамене):
+# 90 с хватает на загрузку и обработку, но не держит студента бесконечно.
+DEEPGRAM_STT_BATCH_TIMEOUT = 90.0
+# Keyterm Prompting: до 100 терминов и 500 токенов на запрос. Держим запас.
+DEEPGRAM_KEYTERMS_MAX = 90
+DEEPGRAM_KEYTERM_WORDS_MAX = 300
+# Flux TTS: 24 кГц linear16 — то же, что играет браузер без пересчёта.
+DEEPGRAM_TTS_SAMPLE_RATE = 24000
+DEEPGRAM_TTS_TIMEOUT = 15.0
+# Русские голоса Flux TTS по персонажам звонка (утверждено владельцем 14.12.2026).
+DEEPGRAM_VOICES = {
+    "mentor": "flux-mikhail-ru",
+    "kind": "flux-olga-ru",
+    "strict": "flux-kirill-ru",
+    "cheerful": "flux-polina-ru",
+    "professor": "flux-natalia-ru",
+}
+# Старые имена голосов (Silero и OpenAI) → голос Flux: настройки сайта и
+# сохранённые предпочтения студентов продолжают работать.
+DEEPGRAM_VOICE_ALIASES = {
+    "eugene": "flux-mikhail-ru",
+    "baya": "flux-olga-ru",
+    "aidar": "flux-kirill-ru",
+    "xenia": "flux-polina-ru",
+    "kseniya": "flux-natalia-ru",
+    "onyx": "flux-mikhail-ru",
+    "nova": "flux-olga-ru",
+    "echo": "flux-kirill-ru",
+    "shimmer": "flux-polina-ru",
+    "fable": "flux-natalia-ru",
+    "alloy": "flux-mikhail-ru",
+}
+DEEPGRAM_TTS_CHUNK_CHARS = 120
+
 # --- VAD и конец реплики -------------------------------------------------------
 VAD_THRESHOLD = 0.5
 VAD_MIN_SPEECH_MS = 250
@@ -39,13 +95,20 @@ VAD_PREROLL_MS = 300
 # 3 с не обрывают ответ на середине (план требует не резать паузы 2,5–3 с).
 ENDPOINT_TALK_MS = 800
 ENDPOINT_EXAM_MS = 3000
+# Долгий ответ (20–60 с) нельзя резать на паузе 2–3 с: после 8 с речи порог
+# тишины поднимается до 2,5 с. Короткий вопрос по-прежнему отвечает через 0,8 с.
+ENDPOINT_LONG_AFTER_MS = 8000
+ENDPOINT_LONG_PAUSE_MS = 2500
 # Сколько секунд после конца реплики ещё считаем продолжением мысли: если
 # человек задумался и продолжил, это одна фраза, а не два вопроса. 3 с — как в
 # рабочей версии: длинное окно склеивало уже распознанную фразу со следующей и
 # заставляло распознавать всё заново.
 CONTINUATION_WINDOW_SECONDS = 3.0
-# Страховка памяти: дольше одной реплики не копим.
-MAX_SPEECH_SECONDS = 30.0
+# Страховка памяти: дольше одной реплики не копим. 180 с: студент может
+# рассказывать ответ две-три минуты без пауз, и это не должно обрываться.
+# Буфер нужен только для батч-пути и запасного распознавания; в потоковом
+# режиме звук уходит в Deepgram сразу.
+MAX_SPEECH_SECONDS = 180.0
 # Устный экзамен: студент отвечает 10+ минут, обрывать нельзя. 600 с — верх
 # одной реплики; таймаут всей сессии (30 мин) остаётся отдельным.
 MAX_SPEECH_EXAM_SECONDS = 600.0

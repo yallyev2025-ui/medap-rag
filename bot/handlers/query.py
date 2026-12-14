@@ -281,7 +281,7 @@ async def handle_question(message: Message, db_user: User, usage_ctx: dict) -> N
 
 @router.message(F.voice, StateFilter(None))
 async def handle_voice_question(message: Message, db_user: User, usage_ctx: dict) -> None:
-    """Голосовой вопрос (подписчикам): распознаём Fal, отвечаем текстом и голосом Silero. Остальным — вежливый отказ без траты лимита."""
+    """Голосовой вопрос (подписчикам): распознаём Deepgram, отвечаем текстом и голосом Flux. Остальным — вежливый отказ без траты лимита."""
     from app.voice.bot_audio import transcribe_ogg
 
     if not can_use_deep(db_user):
@@ -292,7 +292,7 @@ async def handle_voice_question(message: Message, db_user: User, usage_ctx: dict
     try:
         buffer = await message.bot.download(message.voice)
         with request_context(user_id=f"telegram:{db_user.id}", channel="telegram", workflow="SPEECH_TO_TEXT"):
-            question = await transcribe_ogg(buffer.read())
+            question = await transcribe_ogg(buffer.read(), db_user.current_subject or "")
     except Exception:
         logger.exception("Ошибка распознавания голосового вопроса")
         await _set_status(status, ERROR_TEXT)

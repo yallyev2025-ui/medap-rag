@@ -1,9 +1,9 @@
-"""Аудио для Telegram-бота: OGG/Opus ↔ PCM16 и распознавание через Fal.
+"""Аудио для Telegram-бота: OGG/Opus ↔ PCM16 и распознавание через Deepgram.
 
-Зачем отдельный модуль: в Telegram голос приходит как OGG/Opus, а Fal STT и
-Silero TTS работают с PCM16. Конвертация — через ffmpeg (он уже в образе,
-Dockerfile), без платного OpenAI. Тот же движок, что у сайта: распознаём Fal,
-отвечаем Silero, отправляем голосовое сообщение OGG/Opus.
+Зачем отдельный модуль: в Telegram голос приходит как OGG/Opus, а Deepgram
+работает с PCM16. Конвертация — через ffmpeg (он уже в образе, Dockerfile).
+Тот же движок, что у сайта: распознаём Deepgram, отвечаем Flux TTS,
+отправляем голосовое сообщение OGG/Opus.
 """
 
 from __future__ import annotations
@@ -56,12 +56,12 @@ async def pcm_to_ogg(pcm: bytes, rate: int = TTS_RATE) -> bytes:
 
 
 async def transcribe_ogg(data: bytes, hint: str = "") -> str:
-    """Распознать голосовое сообщение: Fal на ключе картинок. Без OpenAI."""
-    from app.voice.fal_stt import make_stt
+    """Распознать голосовое сообщение: Deepgram, ключ только на этом сервере."""
+    from app.voice.stt_factory import make_stt
 
     stt = make_stt()
     if not stt.enabled:
-        raise SttError("Распознавание речи не настроено: нет IMAGE_API_KEY")
+        raise SttError("Распознавание речи не настроено: нет DEEPGRAM_API_KEY")
     pcm = await ogg_to_pcm(data)
     if not pcm:
         return ""
