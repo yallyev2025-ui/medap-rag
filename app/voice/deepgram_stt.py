@@ -188,14 +188,17 @@ class DeepgramStream:
         # обогнать последние 200–300 мс речи, иначе последняя фраза потеряется.
         try:
             await asyncio.wait_for(self._queue.join(), timeout=0.7)
-        except asyncio.TimeoutError:
+        except asyncio.TimeoutError as exc:
+            # Часть речи ещё не ушла: Finalize обогнал бы её и потерял хвост.
+            self._error = "send queue timeout"
             logger.warning("Deepgram STT: очередь не успела опустеть перед Finalize")
+            raise DeepgramError("Deepgram STT: очередь отправки переполнена", retryable=True) from exc
         self._from_finalize = False
         try:
             await self._conn.send(json.dumps({"type": "Finalize"}))
         except Exception as exc:
             self._error = str(exc)[:200]
-            return self.text()
+            raise DeepgramError(f"Deepgram STT Finalize: {exc}", retryable=True) from exc
         loop = asyncio.get_running_loop()
         deadline = loop.time() + max(0.2, timeout)
         quiet = vc.DEEPGRAM_STT_FINAL_QUIET_MS / 1000
