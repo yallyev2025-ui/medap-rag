@@ -69,6 +69,8 @@ class DeepgramLiveTts:
         ws_url: str = vc.DEEPGRAM_WS_URL,
         sample_rate: int = vc.DEEPGRAM_TTS_SAMPLE_RATE,
         timeout: float = vc.DEEPGRAM_TTS_TIMEOUT,
+        first_audio_timeout: float = vc.DEEPGRAM_TTS_FIRST_AUDIO_TIMEOUT,
+        idle_timeout: float = vc.DEEPGRAM_TTS_IDLE_TIMEOUT,
     ) -> None:
         self.api_key = api_key
         self.voice = voice_model(voice)
@@ -76,6 +78,8 @@ class DeepgramLiveTts:
         self.ws_url = ws_url.rstrip("/")
         self.sample_rate = sample_rate
         self.timeout = timeout
+        self.first_audio_timeout = first_audio_timeout
+        self.idle_timeout = idle_timeout
         self._conn: Any = None
         self._reader: asyncio.Task | None = None
         self._queue: asyncio.Queue[bytes | None] | None = None
@@ -150,16 +154,21 @@ class DeepgramLiveTts:
             raise DeepgramTtsError(f"Deepgram TTS send: {exc}") from exc
         started = time.monotonic()
         finished = False
+        got_audio = False
         try:
             while True:
+                limit = self.idle_timeout if got_audio else self.first_audio_timeout
                 try:
-                    item = await asyncio.wait_for(queue.get(), timeout=self.timeout)
+                    item = await asyncio.wait_for(queue.get(), timeout=limit)
                 except asyncio.TimeoutError:
                     await self.close()
-                    raise DeepgramTtsError(f"Deepgram TTS не ответил за {self.timeout:.0f} с") from None
+                    raise DeepgramTtsError(f"Deepgram TTS не ответил за {limit:.1f} с") from None
                 if item is None:
+                    if self._fatal:
+                        raise DeepgramTtsError(self._fatal)
                     finished = True
                     break
+                got_audio = True
                 yield item
         finally:
             if self._queue is queue:
@@ -231,6 +240,15 @@ class DeepgramLiveTts:
             logger.warning("Deepgram TTS: чтение прервалось: %s", exc)
             if self._queue is not None:
                 self._queue.put_nowait(None)
+        finally:
+            # Штатное закрытие сервером — тоже сбой: иначе следующий фрагмент
+            # уйдёт в мёртвый сокет и будет ждать таймаута.
+            if not self._closed and not self._fatal:
+                self._fatal = "Deepgram TTS: соединение закрыто"
+                USAGE.error("tts_closed")
+                logger.warning("Deepgram TTS: соединение закрыто сервером")
+                if self._queue is not None:
+                    self._queue.put_nowait(None)
 
 
 class DeepgramTts:
@@ -250,6 +268,7 @@ class DeepgramTts:
         self.timeout = timeout
         self.cache = LruCache(vc.TTS_CACHE_MB)
         self.last_error = ""
+        self.last_voice = ""
 
     @property
     def enabled(self) -> bool:
@@ -260,6 +279,8 @@ class DeepgramTts:
             "provider": "deepgram" if self.enabled else "off",
             "enabled": self.enabled,
             "model": "flux",
+            "last_voice": self.last_voice or voice_model("mentor"),
+            "voices": dict(vc.DEEPGRAM_VOICES),
             "sample_rate": self.sample_rate,
             "cache_hits": self.cache.hits,
             "cache_misses": self.cache.misses,
@@ -271,6 +292,7 @@ class DeepgramTts:
         return result
 
     def open_live(self, voice: str, rate: float = 1.0) -> DeepgramLiveTts:
+        self.last_voice = voice_model(voice)
         return DeepgramLiveTts(self.api_key, voice, rate, ws_url=self.ws_url, sample_rate=self.sample_rate, timeout=self.timeout)
 
     async def synth(self, text: str, voice: str, rate: float = 1.0, **_unused: object) -> TtsResult | None:

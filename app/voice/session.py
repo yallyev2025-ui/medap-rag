@@ -156,6 +156,8 @@ class VoiceSession:
         # Потоковое распознавание (Deepgram): одно соединение на разговор.
         self._stream: Any = None
         self._stream_failed = False
+        # Карантин VAD после конца реплики: хвост/эхо не запускают новую.
+        self._ignore_vad_until = 0.0
         # Потоковый синтез: канал на персонажа и скорость.
         self._live: Any = None
         self._live_key: tuple[str, float] | None = None
@@ -271,31 +273,82 @@ class VoiceSession:
         self.history.append({"role": "assistant", "text": text})
         self.history = self.history[-vc.HISTORY_TURNS:]
         self._save()
-        result = None
-        try:
-            result = await self.tts.synth(text, self.persona.voice, self.rate)
-        except Exception as exc:
-            # Без озвучки приветствие всё равно видно и машет — это не сбой звонка.
-            logger.warning("Приветствие без звука: %s", exc)
-        if result is not None:
-            await self._set_state("speaking")
-            duration_ms = int(len(result.audio) / 2 / result.sample_rate * 1000) if result.fmt == "pcm16" else 0
-            await self._send(
-                {
-                    "t": JSON_AUDIO,
-                    "seq": 1,
-                    "format": result.fmt,
-                    "sampleRate": result.sample_rate,
-                    "durationMs": duration_ms,
-                    "text": text,
-                    "turnId": turn,
-                    "provider": result.provider,
-                    "cached": result.cached,
-                }
-            )
-            for offset in range(0, len(result.audio), AUDIO_CHUNK):
-                await self._send_bytes(result.audio[offset:offset + AUDIO_CHUNK])
-            await self._send({"t": "audio_end", "seq": 1, "turnId": turn})
+        # Сначала озвучиваем приветствие через тот же живой канал, который
+        # потом озвучит ответ: соединение Deepgram прогрето заранее, первый
+        # ответ не платит за handshake.
+        played = False
+        live = await self._live_tts()
+        if live is not None:
+            sent = 0
+            header = False
+            try:
+                async for piece in live.speak(text):
+                    if not piece:
+                        continue
+                    if not header:
+                        header = True
+                        await self._set_state("speaking")
+                        await self._send(
+                            {
+                                "t": JSON_AUDIO,
+                                "seq": 1,
+                                "format": "pcm16",
+                                "sampleRate": vc.DEEPGRAM_TTS_SAMPLE_RATE,
+                                "durationMs": int(len(text) / 15 * 1000),
+                                "text": text,
+                                "turnId": turn,
+                                "provider": "deepgram",
+                                "cached": False,
+                                "stream": True,
+                            }
+                        )
+                    for offset in range(0, len(piece), AUDIO_CHUNK):
+                        block = piece[offset:offset + AUDIO_CHUNK]
+                        await self._send_bytes(block)
+                        sent += len(block)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                logger.warning("Потоковое приветствие не удалось: %s", exc)
+            if sent:
+                # Уже прозвучавшую часть не синтезируем заново.
+                await self._send(
+                    {
+                        "t": "audio_end",
+                        "seq": 1,
+                        "turnId": turn,
+                        "durationMs": int(sent / 2 / vc.DEEPGRAM_TTS_SAMPLE_RATE * 1000),
+                    }
+                )
+                played = True
+            if not played:
+                await self._drop_live()
+        if not played:
+            result = None
+            try:
+                result = await self.tts.synth(text, self.persona.voice, self.rate)
+            except Exception as exc:
+                # Без озвучки приветствие всё равно видно и машет — это не сбой звонка.
+                logger.warning("Приветствие без звука: %s", exc)
+            if result is not None:
+                await self._set_state("speaking")
+                duration_ms = int(len(result.audio) / 2 / result.sample_rate * 1000) if result.fmt == "pcm16" else 0
+                await self._send(
+                    {
+                        "t": JSON_AUDIO,
+                        "seq": 1,
+                        "format": result.fmt,
+                        "sampleRate": result.sample_rate,
+                        "durationMs": duration_ms,
+                        "text": text,
+                        "turnId": turn,
+                        "provider": result.provider,
+                        "cached": result.cached,
+                    }
+                )
+                for offset in range(0, len(result.audio), AUDIO_CHUNK):
+                    await self._send_bytes(result.audio[offset:offset + AUDIO_CHUNK])
+                await self._send({"t": "audio_end", "seq": 1, "turnId": turn})
         await self._send({"t": "turn_end", "turnId": turn, "reason": "done"})
         await self._set_state("listening")
 
@@ -417,6 +470,10 @@ class VoiceSession:
                 if len(self._speech) > self._speech_cap:
                     await self._end_speech("overflow", ptt=self.ptt)
             return
+        # Хвост той же фразы/эхо после PTT или конца реплики не должен
+        # запускать новую реплику и отменять ответ.
+        if time.monotonic() < self._ignore_vad_until:
+            return
         event = self.endpointer.feed(voiced, 32)
         # Ответ длиной 20–60 с не должен обрываться на паузе 2–3 с. Как только
         # человек говорит дольше 8 с, ждём тишину 2,5 с; короткие реплики
@@ -502,30 +559,13 @@ class VoiceSession:
         self.endpointer.end_silence_ms = self.end_silence
         self.endpointer.speech_ms = 0
         self.endpointer.silence_ms = 0
-        self._cancelled_turn = None
-        await self._cancel_turn("barge_in")
-        await self._set_state("listening")
+        # ВАЖНО: старт новой реплики не отменяет текущий ответ. Перебивание
+        # приходит явной командой cancel/speech_start от клиента или
+        # подтверждается финальным текстом новой реплики. Иначе хвост/эхо
+        # после PTT убивает ответ до того, как бот успел заговорить.
         if streaming:
-            # Прошлая реплика могла ещё добирать хвост в Deepgram. Дожидаемся
-            # её Finalize, иначе reset очистит сегменты, которые ещё читает
-            # предыдущий ход, и текст перепутается. Ограничено таймаутом:
-            # новая речь важнее зависшего соединения.
-            await self._settle_stt()
-            # Поздний финал прошлой реплики мог успеть запустить ответ.
-            # Человек уже говорит новое — этот ответ отменяем, текст остаётся
-            # в истории как «поздний», но поверх новой речи не звучит.
-            if self._turn_task is not None and not self._turn_task.done():
-                await self._cancel_turn("barge_in")
             await self._open_stream()
             if self._stream is not None:
-                # Если прошлая реплика не была закрыта (перебивание), сначала
-                # добираем её хвост, чтобы он не смешался с новой фразой.
-                if self._stream.dirty:
-                    try:
-                        await self._stream.finalize(0.5)
-                    except Exception:
-                        pass
-                self._stream.reset()
                 # Преролл (300 мс) уже накоплен локально — отправляем его сразу,
                 # иначе Deepgram не услышит начало первой фразы.
                 self._stream.send(bytes(self._speech))
@@ -538,29 +578,40 @@ class VoiceSession:
         self._capturing = False
         self.endpointer.active = False
         self.endpointer.reset()
+        # Карантин от хвоста/эха после конца реплики.
+        self._ignore_vad_until = time.monotonic() + (vc.VAD_TAIL_COOLDOWN_S if ptt else vc.VAD_END_COOLDOWN_S)
         speech = bytes(self._speech)
         self._speech = bytearray()
         if how == "overflow":
             speech = speech[-self._window_size:] if len(speech) > self._window_size else speech
         duration = len(speech) / 2 / self.sample_rate
         self._last_speech_rms = pcm_rms(speech)
-        streaming = self._stream is not None and not self._stream_failed
+        stream = self._stream if not self._stream_failed else None
+        streaming = stream is not None
+        if streaming:
+            # Поток на реплику: забираем его у сессии, чтобы новые кадры не
+            # попали в старый ход; _emit_stream сам закроет соединение.
+            self._stream = None
+            self._stream_failed = True
         if duration * 1000 < vc.VAD_MIN_SPEECH_MS:
             record_probe("too_short", mode=self.mode, ms=round(duration * 1000))
             if streaming:
-                self._stt_task = asyncio.create_task(self._drain_stream())
+                self._stt_task = asyncio.create_task(self._drain_stream(stream))
             return
         if not getattr(self.stt, "enabled", True):
             # Ключей распознавания нет: это не «вы тихо говорите», а сбой настройки.
             # Сказать честно один раз на реплику, а не повторять «не расслышал».
             record_probe("disabled", mode=self.mode, ms=round(duration * 1000))
+            if streaming:
+                self._stt_task = asyncio.create_task(self._drain_stream(stream))
             await self._send(protocol.error("stt_unavailable", "Распознавание речи сейчас недоступно. Попробуйте позже.", retryable=True))
             await self._set_state("listening")
             return
-        if stt_mod.silence(speech):
+        if stt_mod.silence(speech) and not streaming:
             record_probe("silence", mode=self.mode, ms=round(duration * 1000), rms=round(self._last_speech_rms, 4))
-            if streaming:
-                self._stt_task = asyncio.create_task(self._drain_stream())
+            # Не молчим: VAD сработал, но звука мало. В потоковом режиме этот
+            # путь не используется — Deepgram сам решит, есть ли там речь.
+            await self._send(protocol.error("stt_empty", "Не расслышал: говорите ближе к микрофону.", retryable=True))
             return
         if self.mode != "exam" and not ptt and not streaming:
             # Экзамен и PTT не склеиваем: каждое нажатие — отдельная реплика.
@@ -571,7 +622,7 @@ class VoiceSession:
         if streaming:
             # Потоковый путь: Finalize добирает хвост, подтверждённые сегменты
             # уже накоплены. Задача отдельная, чтобы приём аудио не ждал.
-            self._stt_task = asyncio.create_task(self._emit_stream(generation, speech, duration))
+            self._stt_task = asyncio.create_task(self._emit_stream(generation, speech, duration, stream))
             return
         # PTT уже распознал накопленные куски во время удержания кнопки —
         # здесь достаточно последнего хвоста. Если какое-то окно не успело
@@ -613,16 +664,14 @@ class VoiceSession:
             stream.send(frame)
 
     async def _open_stream(self) -> None:
-        """Одно соединение Deepgram на разговор: открываем при первой реплике."""
-        stream = self._stream
-        if stream is not None and stream.alive:
-            # Термины могли смениться вместе с предметом или вопросом.
-            terms = self.stt.keyterms(self._hint())
-            if terms and terms != stream.keyterms:
-                await stream.configure(terms)
-            self._stream_failed = False
-            return
-        if stream is not None:
+        """Свежее соединение Deepgram на каждую реплику.
+
+        Раньше соединение жило весь разговор, и если Deepgram закрывал его в
+        простое, следующая реплика уходила в мёртвый сокет и ждала запасного
+        распознавания. Новое соединение на реплику надёжнее и не добавляет
+        задержки: handshake идёт, пока человек ещё говорит.
+        """
+        if self._stream is not None:
             await self._close_stream()
         try:
             self._stream = await self.stt.open_stream(self._hint(), self.sample_rate, on_interim=self._stream_partial)
@@ -642,28 +691,14 @@ class VoiceSession:
             except Exception as exc:
                 logger.debug("Deepgram STT: закрытие: %s", exc)
 
-    async def _settle_stt(self) -> None:
-        """Не начинать новую реплику, пока прошлая дописывает хвост (ограниченно)."""
-        task = self._stt_task
-        if task is None or task.done():
-            return
-        try:
-            await asyncio.wait_for(asyncio.shield(task), timeout=vc.DEEPGRAM_STT_FINALIZE_MS / 1000 + 0.5)
-        except Exception:
-            # Зависший хвост не должен блокировать новый ход: старый текст
-            # либо уже отдан, либо будет добран батчем из сохранённой речи.
-            logger.warning("Deepgram STT: прошлая реплика не успела закрыться")
-
-    async def _drain_stream(self) -> None:
-        """Реплика отброшена (тишина/слишком коротко): добить буфер и начать заново."""
-        stream = self._stream
+    async def _drain_stream(self, stream: Any) -> None:
+        """Реплика отброшена (слишком коротко): закрыть соединение без Finalize."""
         if stream is None:
             return
         try:
-            await stream.finalize(0.4)
-        except Exception:
-            pass
-        stream.reset()
+            await stream.close()
+        except Exception as exc:
+            logger.debug("Deepgram STT: закрытие отброшенной реплики: %s", exc)
 
     async def _stream_partial(self, text: str) -> None:
         clean = text.strip()
@@ -671,10 +706,9 @@ class VoiceSession:
             return
         await self._send({"t": "partial", "text": clean, "stable": False})
 
-    async def _emit_stream(self, generation: int, speech: bytes, duration: float) -> None:
+    async def _emit_stream(self, generation: int, speech: bytes, duration: float, stream: Any) -> None:
         """Конец реплики: Finalize → подтверждённые сегменты → (при пустоте) батч."""
         started = time.monotonic()
-        stream = self._stream
         text = ""
         used_stream = False
         broken = stream is not None and not stream.alive
@@ -685,21 +719,28 @@ class VoiceSession:
             # потоковой попытки тоже были списаны — учитываем их.
             USAGE.stt(duration, keyterms=bool(stream and stream.keyterms))
             record_probe("stream_broken", mode=self.mode, bytes=len(speech))
-        if stream is not None and not broken:
-            try:
-                text = await stream.finalize()
-                used_stream = bool(text.strip())
-                if used_stream and not stream.alive:
-                    # Соединение закрылось прямо во время Finalize: хвост мог
-                    # не дойти. Не рискуем — распознаем всю запись батчем.
-                    USAGE.stt(duration, keyterms=bool(stream.keyterms))
-                    broken = True
-                    text = ""
-                    used_stream = False
-                    record_probe("stream_broken", mode=self.mode, bytes=len(speech))
-            except Exception as exc:
-                logger.warning("Deepgram STT: Finalize не удался: %s", exc)
-                record_probe("stream_finalize_error", mode=self.mode, error=str(exc)[:200])
+        try:
+            if stream is not None and not broken:
+                try:
+                    text = await stream.finalize()
+                    used_stream = bool(text.strip())
+                    if used_stream and not stream.alive:
+                        # Соединение закрылось прямо во время Finalize: хвост мог
+                        # не дойти. Не рискуем — распознаем всю запись батчем.
+                        USAGE.stt(duration, keyterms=bool(stream.keyterms))
+                        broken = True
+                        text = ""
+                        used_stream = False
+                        record_probe("stream_broken", mode=self.mode, bytes=len(speech))
+                except Exception as exc:
+                    logger.warning("Deepgram STT: Finalize не удался: %s", exc)
+                    record_probe("stream_finalize_error", mode=self.mode, error=str(exc)[:200])
+        finally:
+            if stream is not None:
+                try:
+                    await stream.close()
+                except Exception as exc:
+                    logger.debug("Deepgram STT: закрытие после реплики: %s", exc)
         if broken or not text.strip():
             # Finalize не успел или соединение оборвалось: добираем ту же
             # реплику тем же провайдером. Это не откат на старого провайдера —
@@ -737,6 +778,11 @@ class VoiceSession:
 
     async def _deliver_final(self, final: str, stale: bool) -> None:
         """Готовый текст реплики → сайт → ответ. Поздний текст не выбрасываем."""
+        # Поздний финал прошлой реплики, когда человек уже говорит новую,
+        # не должен запускать ответ поверх новой речи.
+        if stale and self._capturing:
+            record_probe("stale", mode=self.mode, chars=len(final))
+            return
         # Два хода одновременно не должны звучать: если предыдущий ответ ещё
         # идёт, новая распознанная реплика его заменяет (это перебивание).
         if self._turn_task is not None and not self._turn_task.done():
@@ -895,8 +941,23 @@ class VoiceSession:
         form["explainStyle"] = self.explain_style
 
         said: list[str] = []
-        seq = 0
         finished = False
+        # Чтение ответа сайта и озвучка развязаны: поток читается непрерывно,
+        # а TTS-воркер берёт готовые фразы из очереди. Раньше бот ждал полной
+        # озвучки куска, останавливая чтение NDJSON и саму модель.
+        say_queue: asyncio.Queue[dict[str, Any] | None] = asyncio.Queue()
+
+        async def tts_worker() -> None:
+            worker_seq = 0
+            while True:
+                item = await say_queue.get()
+                if item is None:
+                    return
+                worker_seq = await self._say(item, turn_id, worker_seq, metrics, said)
+
+        worker = asyncio.create_task(tts_worker())
+        stream_ok = False
+        first_say = False
         timeout = httpx.Timeout(connect=5.0, read=200.0, write=10.0, pool=5.0)
         try:
             async with httpx.AsyncClient(timeout=timeout) as client:
@@ -904,9 +965,6 @@ class VoiceSession:
                     if response.status_code != 200:
                         body = (await response.aread()).decode("utf-8", "ignore")[:300]
                         logger.warning("call/turn %s: %s", response.status_code, body)
-                        # Показываем то, что ответил сайт: раньше любой 403
-                        # превращался в «лимит голоса исчерпан», даже когда
-                        # причина была совсем другой.
                         detail = ""
                         try:
                             parsed_body = json.loads(body)
@@ -934,7 +992,10 @@ class VoiceSession:
                             continue
                         kind = event.get("t")
                         if kind == "say":
-                            seq = await self._say(event, turn_id, seq, metrics, said)
+                            if not first_say:
+                                first_say = True
+                                metrics.mark("first_token")
+                            say_queue.put_nowait(event)
                         elif kind == "heard":
                             heard = str(event.get("text") or "")
                             # Сайт присылает тот же транскрипт (иногда исправленный).
@@ -970,7 +1031,15 @@ class VoiceSession:
                             metrics.set("gap", bool(event.get("gap")))
                         elif kind == "error":
                             await self._send(protocol.error("llm_failed", str(event.get("message") or "Сбой разговора"), retryable=True, turn_id=turn_id))
+            # Поток текста закончился: дочитываем очередь озвучки и только
+            # потом закрываем ход. Чтение при этом уже не тормозило модель.
+            say_queue.put_nowait(None)
+            await worker
+            stream_ok = True
         except asyncio.CancelledError:
+            if not worker.done():
+                worker.cancel()
+            await asyncio.gather(worker, return_exceptions=True)
             # Перебили: в историю попадает только то, что ассистент успел
             # произнести. Иначе следующий ход выглядит так, будто он не помнит
             # собственную недосказанную реплику.
@@ -980,11 +1049,29 @@ class VoiceSession:
                 self.history.append({"role": "assistant", "text": partial})
                 self.history = self.history[-vc.HISTORY_TURNS:]
                 self._save()
+            metrics.set("cancelled", True)
+            metrics.set("emotions", self._emo_total)
+            metrics.set("emotion_invalid", self._emo_invalid)
+            metrics.emit()
             await self._send({"t": "turn_end", "turnId": turn_id, "reason": "cancelled"})
             raise
         except Exception as exc:
             logger.warning("Ход разговора не удался: %s", exc)
+            if not worker.done():
+                worker.cancel()
+            await asyncio.gather(worker, return_exceptions=True)
+            metrics.set("error", str(exc)[:120])
             await self._send(protocol.error("llm_failed", "Связь с ответом прервалась, попробуйте ещё раз.", retryable=True, turn_id=turn_id))
+        finally:
+            if not worker.done():
+                worker.cancel()
+                await asyncio.gather(worker, return_exceptions=True)
+
+        if not stream_ok:
+            metrics.set("emotions", self._emo_total)
+            metrics.set("emotion_invalid", self._emo_invalid)
+            metrics.emit()
+            return
 
         answer = " ".join(said).strip()
         if answer:
@@ -1015,8 +1102,15 @@ class VoiceSession:
         # Первый звук должен появиться как можно раньше. В потоковом режиме
         # фрагмент уходит в Deepgram сразу и не ждёт остальных. Батч-синтез
         # (откат/локальный голос) по-прежнему готовит куски параллельно.
-        chunks = split_tts(clean, limit=vc.TTS_CHUNK_CHARS) or [clean]
+        chunks = [chunk for chunk in (split_tts(clean, limit=vc.TTS_CHUNK_CHARS) or [clean]) if chunk]
+        # Первые 5–6 слов ответа — отдельный первый фрагмент: звук должен
+        # начаться сразу, не дожидаясь конца длинного предложения.
+        if not said and chunks:
+            head_words = chunks[0].split()
+            if len(head_words) > 6:
+                chunks = [" ".join(head_words[:6]), " ".join(head_words[6:]), *chunks[1:]]
         live = await self._live_tts()
+        retry_live = True
         sem = asyncio.Semaphore(3)
 
         async def synth(chunk: str):
@@ -1041,6 +1135,20 @@ class VoiceSession:
                     except Exception as exc:
                         logger.warning("Потоковый TTS не удался: %s", exc)
                         sent = 0
+                    if not sent and retry_live:
+                        # Канал мог умереть в простое. Один раз открываем свежий
+                        # и повторяем этот же фрагмент (он ещё ничего не отправил).
+                        retry_live = False
+                        await self._drop_live()
+                        live = await self._live_tts()
+                        if live is not None:
+                            try:
+                                sent = await self._stream_chunk(live, chunk, seq, turn_id, metrics)
+                            except asyncio.CancelledError:
+                                raise
+                            except Exception as exc:
+                                logger.warning("Потоковый TTS (новый канал) не удался: %s", exc)
+                                sent = 0
                     if sent:
                         await self._send(
                             {

@@ -317,6 +317,12 @@ class DeepgramStream:
             self._error = str(exc)[:200]
             logger.warning("Deepgram STT: чтение прервалось: %s", exc)
         finally:
+            # Если сервер закрыл соединение сам (а не мы через close()), это
+            # сбой: stream.alive должен стать false, иначе следующая реплика
+            # уйдёт в мёртвый сокет.
+            if not self._closed and not self._error:
+                self._error = "Deepgram STT: соединение закрыто"
+                logger.warning("Deepgram STT: соединение закрыто сервером")
             self._final_event.set()
 
     async def _on_results(self, event: dict[str, Any]) -> None:

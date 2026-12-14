@@ -144,6 +144,7 @@ from app.voice.deepgram_stt import (  # noqa: E402
 from app.voice.deepgram_tts import (  # noqa: E402
     DeepgramLiveTts,
     DeepgramTts,
+    DeepgramTtsError,
     normalized_speed,
     voice_model,
 )
@@ -276,6 +277,13 @@ async def test_batch() -> None:
     ok(stt.status()["model"] == "nova-3-medical", "/ready видит модель")
 
 
+async def _anext_or_error(gen: Any):
+    try:
+        return await gen.__anext__()
+    except BaseException as exc:  # noqa: BLE001
+        return exc
+
+
 async def test_tts() -> None:
     ok(voice_model("eugene") == "flux-mikhail-ru", "старый голос ментора → русский Flux")
     ok(voice_model("нова") == "flux-mikhail-ru", "неизвестный голос → голос ментора по умолчанию")
@@ -307,6 +315,20 @@ async def test_tts() -> None:
 
     live2 = DeepgramLiveTts("key", "kind", 1.0, ws_url="wss://api.eu.deepgram.com")
     ok(live2.voice == "flux-olga-ru", "персонаж kind → flux-olga-ru")
+
+    # Таймаут первого звука короткий, а не 15 секунд.
+    slow = DeepgramLiveTts("key", "mentor", 1.0, ws_url="wss://api.eu.deepgram.com", first_audio_timeout=0.08)
+    slow_task = asyncio.create_task(_anext_or_error(slow.speak("Проверка таймаута")))
+    err = await asyncio.wait_for(slow_task, 1.0)
+    ok(isinstance(err, DeepgramTtsError), "нет первого звука за таймаут — ошибка, а не 15 с тишины")
+
+    # Сервер закрыл соединение штатно — канал помечается мёртвым.
+    closed = DeepgramLiveTts("key", "mentor", 1.0, ws_url="wss://api.eu.deepgram.com", first_audio_timeout=0.5)
+    closed_task = asyncio.create_task(_anext_or_error(closed.speak("Проверка обрыва")))
+    await asyncio.sleep(0.03)
+    await LAST["conn"].inbox.put(None)  # type: ignore[union-attr]
+    err2 = await asyncio.wait_for(closed_task, 1.0)
+    ok(isinstance(err2, DeepgramTtsError) and not closed.alive, "закрытое сервером соединение не считается живым")
 
 
 async def test_tts_synth_and_chain() -> None:
@@ -357,14 +379,15 @@ class FakeWs:
 
 
 class FakeLive:
-    def __init__(self, fail_first: bool = False) -> None:
+    def __init__(self, fail_first: bool = False, fail_always: bool = False) -> None:
         self.texts: list[str] = []
         self.closed = False
         self.fail_first = fail_first
+        self.fail_always = fail_always
 
     async def speak(self, text: str):
         self.texts.append(text)
-        if self.fail_first and len(self.texts) == 1:
+        if self.fail_always or (self.fail_first and len(self.texts) == 1):
             raise RuntimeError("канал оборвался")
         yield b"\x01\x00" * 100
         yield b"\x02\x00" * 100
@@ -425,13 +448,23 @@ async def test_session_say() -> None:
     ok(len(session.ws.binary) == len(said) * 2, "PCM уходит сразу, без ожидания всего ответа")
     ok("first_audio" in metrics.marks, "метрика первого звука записана")
 
+    quick = FakeLive()
+    session_q = make_session(quick)
+    await session_q._say({"text": "Один два три четыре пять шесть семь восемь."}, 1, 0, TurnMetrics("s", 1, "talk"), [])
+    ok(quick.texts and quick.texts[0] == "Один два три четыре пять шесть", "первые 6 слов уходят в озвучку отдельным фрагментом")
+
     broken = FakeLive(fail_first=True)
     session2 = make_session(broken)
     seq2 = await session2._say({"text": "Анемия — это снижение гемоглобина. Одышка появляется при нагрузке."}, 1, 0, TurnMetrics("s", 1, "talk"), [])
     ok(seq2 >= 1 and broken.closed, "оборванный канал закрывается, ответ не теряется")
-    ok(session2.tts.synth_calls == seq2, "после обрыва фрагменты озвучены обычным путём, без второго канала")
+    ok(session2.tts.synth_calls == 0, "после обрыва один раз открывается свежий канал, без батча")
     headers2 = [item for item in session2.ws.json if item.get("t") == "audio"]
-    ok(len(headers2) == seq2 and all(item.get("provider") == "deepgram" for item in headers2), "звук после сбоя — тот же Deepgram, без смены провайдера")
+    ok(len(headers2) == seq2 and all(item.get("stream") and item.get("provider") == "deepgram" for item in headers2), "звук после сбоя — тот же Deepgram, без смены провайдера")
+
+    dead = FakeLive(fail_always=True)
+    session3 = make_session(dead)
+    seq3 = await session3._say({"text": "Анемия — это снижение гемоглобина. Одышка появляется при нагрузке."}, 1, 0, TurnMetrics("s", 1, "talk"), [])
+    ok(seq3 >= 1 and session3.tts.synth_calls == seq3, "если оба живых канала упали — фрагменты озвучены обычным Deepgram")
 
 
 async def main() -> None:
