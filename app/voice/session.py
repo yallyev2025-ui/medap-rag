@@ -511,6 +511,11 @@ class VoiceSession:
             # предыдущий ход, и текст перепутается. Ограничено таймаутом:
             # новая речь важнее зависшего соединения.
             await self._settle_stt()
+            # Поздний финал прошлой реплики мог успеть запустить ответ.
+            # Человек уже говорит новое — этот ответ отменяем, текст остаётся
+            # в истории как «поздний», но поверх новой речи не звучит.
+            if self._turn_task is not None and not self._turn_task.done():
+                await self._cancel_turn("barge_in")
             await self._open_stream()
             if self._stream is not None:
                 # Если прошлая реплика не была закрыта (перебивание), сначала
@@ -732,6 +737,10 @@ class VoiceSession:
 
     async def _deliver_final(self, final: str, stale: bool) -> None:
         """Готовый текст реплики → сайт → ответ. Поздний текст не выбрасываем."""
+        # Два хода одновременно не должны звучать: если предыдущий ответ ещё
+        # идёт, новая распознанная реплика его заменяет (это перебивание).
+        if self._turn_task is not None and not self._turn_task.done():
+            await self._cancel_turn("barge_in")
         if not stale:
             self._generation += 1
             self._partials = {}

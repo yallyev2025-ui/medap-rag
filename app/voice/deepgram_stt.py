@@ -113,14 +113,17 @@ def _query_pairs(terms: list[str], sample_rate: int, *, streaming: bool) -> list
     pairs: list[tuple[str, str]] = [
         ("model", vc.DEEPGRAM_STT_MODEL),
         ("language", vc.DEEPGRAM_STT_LANGUAGE),
-        ("encoding", "linear16"),
-        ("sample_rate", str(int(sample_rate))),
-        ("channels", "1"),
         ("smart_format", "true"),
         ("punctuate", "true"),
         ("redact_usage", "true"),
     ]
     if streaming:
+        # Поток — сырой PCM16: формат задаём параметрами.
+        pairs += [
+            ("encoding", "linear16"),
+            ("sample_rate", str(int(sample_rate))),
+            ("channels", "1"),
+        ]
         pairs += [
             ("interim_results", "true"),
             ("vad_events", "true"),
