@@ -35,6 +35,21 @@ def test_new_version_chunks_do_not_hit_old_cached_answers() -> None:
     assert overlap(old_ids, [101, 102, 9001]) > 0.5  # до переключения кеш работает как раньше
 
 
+def test_exam_chat_can_disable_semantic_cache() -> None:
+    # Экзаменационный ответ не берётся из смыслового кеша по похожести: два вопроса,
+    # отличающиеся одним термином, — разные вопросы. Поле noCache проходит до ask().
+    import inspect
+
+    from app.api.v1 import ChatRequest, StudentAIContext
+    from app.workflows.ask import _ask, ask_grounded
+
+    ctx = StudentAIContext(userId="system")
+    assert ChatRequest(question="Эпителий", context=ctx).noCache is False
+    assert ChatRequest(question="Эпителий", context=ctx, noCache=True).noCache is True
+    assert "no_cache" in inspect.signature(ask_grounded).parameters
+    assert "no_cache" in inspect.signature(_ask).parameters
+
+
 def test_general_search_never_sees_student_files() -> None:
     # Личные файлы студентов лежат с user_id; общий поиск без user_id берёт только общую базу.
     general = _sql(_base_filters(select(BookChunk.id), None, "pathphys", None))

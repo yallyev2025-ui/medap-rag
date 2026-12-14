@@ -102,6 +102,11 @@ class ChatRequest(BaseModel):
     # Справка о студенте от сайта: слабые темы, срок, как объяснять. Не источник
     # фактов — только подсказка для подачи, поэтому не попадает в поиск.
     studentBrief: str | None = Field(default=None, max_length=1200)
+    # Не читать и не писать смысловой кеш ответов (решение владельца 15.12.2026).
+    # Для экзаменационных ответов: два вопроса, отличающиеся одним термином, —
+    # разные вопросы, кеш по похожести не должен отдавать один ответ на оба.
+    # Ментор (чат) поле не передаёт — у него кеш остаётся прежним.
+    noCache: bool = False
 
 
 class Citation(BaseModel):
@@ -364,6 +369,7 @@ async def _answer(payload: ChatRequest, request: Request, forced_workflow: str |
             output_format=payload.outputFormat,
             tier=payload.tier,
             student_brief=payload.studentBrief,
+            no_cache=payload.noCache,
         )
 
     cost_usd_total = cost_rub_total = 0.0

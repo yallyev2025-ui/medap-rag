@@ -345,6 +345,8 @@ async def _ask(
     output_format: str | None = None,
     # Справка о студенте: не источник фактов, а подсказка, как объяснять
     student_brief: str | None = None,
+    # Экзаменационный ответ: не брать готовое из смыслового кеша и не класть туда
+    no_cache: bool = False,
 ) -> AskResult:
     """Отвечает на вопрос по материалам MedAP и возвращает ответ с диагностикой.
 
@@ -778,6 +780,7 @@ async def _ask(
         and not reasoning
         and intent == "SINGLE"
         and answer_cache.cacheable_question(question)
+        and not no_cache
     ):
         cache_key = dict(
             question=question.strip(),
@@ -1002,6 +1005,7 @@ async def ask_grounded(
     output_format: str | None = None,
     tier: str | None = None,
     student_brief: str | None = None,
+    no_cache: bool = False,
 ) -> AskResult:
     """Вариант для API: при отсутствии подтверждения — честный отказ (§15).
 
@@ -1018,6 +1022,7 @@ async def ask_grounded(
         output_format=output_format,
         tier=tier,
         student_brief=student_brief,
+        no_cache=no_cache,
     )
     if result.answer is None:
         result.answer = NO_CONTEXT_ANSWER
