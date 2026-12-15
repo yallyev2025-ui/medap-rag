@@ -197,9 +197,23 @@ async def _luna(system: str, user: str, max_tokens: int, json_mode: bool, images
     except llm.openai.APIError as exc:
         raise RelayError(f"OpenAI: {llm.classify_error(exc, OPENAI, request['model'])}") from exc
     choice = response.choices[0]
+    text = choice.message.content or ""
+    # Рассуждающая модель может потратить весь лимит на размышления и вернуть
+    # пустой текст. Один повтор с увеличенным потолком спасает план и слайды,
+    # вместо того чтобы отдавать человеку «модель вернула пустой ответ».
+    if not text.strip() and max_tokens < MAX_OUTPUT_TOKENS:
+        bigger = min(MAX_OUTPUT_TOKENS, max(max_tokens * 2, max_tokens + 2000))
+        retry_request = llm._build_request(OPENAI, LUNA_MODEL, messages, 0.2, bigger, json_mode)  # noqa: SLF001
+        try:
+            response = await llm._call_with_compat(OPENAI, llm._client(OPENAI), retry_request)  # noqa: SLF001
+            choice = response.choices[0]
+            text = choice.message.content or ""
+            request = retry_request
+        except llm.openai.APIError as exc:
+            raise RelayError(f"OpenAI: {llm.classify_error(exc, OPENAI, request['model'])}") from exc
     input_tokens, cached, output_tokens = llm._usage_tokens(response)  # noqa: SLF001
     return RelayResult(
-        text=choice.message.content or "",
+        text=text,
         input_tokens=input_tokens,
         cached_input_tokens=cached,
         output_tokens=output_tokens,
