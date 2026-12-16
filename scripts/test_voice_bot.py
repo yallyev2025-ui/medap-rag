@@ -84,8 +84,8 @@ class Session:
 
 
 async def main() -> None:
-    free = types.SimpleNamespace(id=1, is_premium=False)
-    paid = types.SimpleNamespace(id=2, is_premium=True)
+    free = types.SimpleNamespace(id=1, is_premium=False, current_subject="")
+    paid = types.SimpleNamespace(id=2, is_premium=True, current_subject="")
 
     # кнопка «Озвучить» — только подписчикам, кнопки источников сохраняются
     ok(q._with_speak(None, False) is None, "бесплатному кнопки нет")
