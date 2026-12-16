@@ -914,6 +914,11 @@ class VoiceSession:
         await self._set_state("thinking")
         if self._cancelled_turn == turn_id:
             return
+        # Базовая реплика («Понял.» и т.п.) звучит сразу, пока сайт и модель
+        # думают. Она уже в кэше с прогрева при старте — ноль ожидания Fal.
+        ack_seq = await self._send_ack(turn_id, metrics)
+        if self._cancelled_turn == turn_id:
+            return
         self.history.append({"role": "student", "text": text})
         self.history = self.history[-vc.HISTORY_TURNS:]
         self._save()
@@ -948,7 +953,7 @@ class VoiceSession:
         say_queue: asyncio.Queue[dict[str, Any] | None] = asyncio.Queue()
 
         async def tts_worker() -> None:
-            worker_seq = 0
+            worker_seq = ack_seq
             while True:
                 item = await say_queue.get()
                 if item is None:
@@ -1086,6 +1091,47 @@ class VoiceSession:
         await self._send({"t": "turn_end", "turnId": turn_id, "reason": "exam_finished" if finished else "done"})
         await self._set_state("listening")
 
+    async def _send_ack(self, turn_id: int, metrics: TurnMetrics) -> int:
+        """Сразу после речи — короткое «Понял.» из кэша, пока думает модель.
+
+        Берём только готовое из кэша: если прогрева ещё не было, молчим и не
+        задерживаем запрос к сайту. Возвращает занятый seq (0 — не отправляли).
+        """
+        if self.mode == "exam":
+            return 0
+        phrases = vc.INWORLD_TTS_ACK_PHRASES
+        if not phrases:
+            return 0
+        # Реплики чередуются по кругу, чтобы одно и то же слово не бесило.
+        phrase = phrases[(max(1, turn_id) - 1) % len(phrases)]
+        lookup = getattr(self.tts, "cached", None)
+        result = lookup(phrase, self.persona.voice, self.rate) if callable(lookup) else None
+        if result is None or not result.audio:
+            return 0
+        self._mark_first_audio(metrics, 1, ack=True)
+        await self._set_state("speaking")
+        duration_ms = int(len(result.audio) / 2 / result.sample_rate * 1000) if result.fmt == "pcm16" else 0
+        await self._send(
+            {
+                "t": JSON_AUDIO,
+                "seq": 1,
+                "format": result.fmt,
+                "sampleRate": result.sample_rate,
+                "durationMs": duration_ms,
+                "text": phrase,
+                "turnId": turn_id,
+                "provider": result.provider,
+                "cached": True,
+            }
+        )
+        for offset in range(0, len(result.audio), AUDIO_CHUNK):
+            if self._cancelled_turn == turn_id:
+                return 1
+            await self._send_bytes(result.audio[offset:offset + AUDIO_CHUNK])
+        await self._send({"t": "audio_end", "seq": 1, "turnId": turn_id})
+        await self._set_state("thinking")
+        return 1
+
     async def _say(self, event: dict[str, Any], turn_id: int, seq: int, metrics: TurnMetrics, said: list[str]) -> int:
         raw = str(event.get("text") or "").strip()
         if not raw:
@@ -1193,7 +1239,10 @@ class VoiceSession:
                     task.cancel()
         return seq
 
-    def _mark_first_audio(self, metrics: TurnMetrics, seq: int) -> None:
+    def _mark_first_audio(self, metrics: TurnMetrics, seq: int, ack: bool = False) -> None:
+        if ack:
+            metrics.mark("ack_audio")
+            return
         name = "first_audio" if "first_audio" not in metrics.marks else f"audio_{seq}"
         metrics.mark(name)
         if "agent_a_first_ms" not in metrics.data:

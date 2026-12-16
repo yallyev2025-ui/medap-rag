@@ -82,6 +82,22 @@ async def warmup() -> None:
         logger.info("Голос v2: TTS прогрет (%s)", tts.stats())
     except Exception as exc:
         logger.warning("Голос v2: прогрев TTS не удался: %s", exc)
+        tts = None
+    # Базовые реплики под каждый персонаж: после конца речи звучат сразу, пока
+    # сайт и модель думают. В кэше — ноль запросов к Fal и ноль ожидания.
+    if tts is not None:
+        try:
+            from app.voice.session import PERSONAS
+
+            items = [
+                (phrase, persona.voice, persona.rate)
+                for persona in PERSONAS.values()
+                for phrase in vc.INWORLD_TTS_ACK_PHRASES
+            ]
+            warmed = await tts.warm_phrases(items)
+            logger.info("Голос v2: базовых реплик в кэше %d/%d", warmed, len(items))
+        except Exception as exc:
+            logger.warning("Голос v2: базовые реплики не прогрелись: %s", exc)
     try:
         # VAD нужен, чтобы шум и эхо не запускали реплику; энергия — только запасной путь.
         vad = SileroVad()

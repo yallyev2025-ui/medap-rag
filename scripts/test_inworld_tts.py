@@ -102,7 +102,12 @@ async def main() -> None:
     ok(result.cached is False, "первый синтез не из кэша")
     ok(posts and posts[0]["voice"] == "Dmitry (ru)" and posts[0]["sample_rate_hertz"] == 24000, "голос и частота ушли в Fal")
     ok(posts[0]["text"] == "Анемия — это снижение гемоглобина.", "текст ушёл в Fal")
+    ok(posts[0]["enable_safety_checker"] is False, "safety checker выключен — лишний проход не тормозит фразу")
     ok(auth_headers and auth_headers[0] == "Key secret-key", "ключ Fal в заголовке")
+    st = tts.stats()
+    ok(isinstance(st.get("last_ms"), int) and isinstance(st.get("post_ms"), int), "/ready видит время синтеза и ответа Fal")
+    ok(isinstance(st.get("audio_ms"), int) and st.get("last_ok_at"), "/ready видит скачивание WAV и время последнего успеха")
+    ok("error" not in st, "успешный синтез не оставляет ошибку")
     ok(usage_mod.USAGE.snapshot()["tts_chars"] == before + len("Анемия — это снижение гемоглобина."), "знаки синтеза учтены")
 
     cached = await tts.synth("Анемия — это снижение гемоглобина.", "mentor", 1.0)
@@ -116,13 +121,70 @@ async def main() -> None:
     broken = InworldTts("secret-key", base_url="https://fal.run", timeout=5.0)
     broken._client = httpx.AsyncClient(transport=httpx.MockTransport(lambda request: httpx.Response(500, text="boom")))
     ok(await broken.synth("Текст", "mentor") is None and "500" in str(broken.stats().get("error", "")), "ошибка Fal — звука нет, причина видна в /ready")
+    ok(isinstance(broken.stats().get("last_ms"), int), "у ошибки тоже есть время в /ready")
     ok(tts._http() is tts._http(), "HTTP-клиент переиспользуется между фразами")
+
+    # Кэш без сети: базовые реплики берутся готовыми мгновенно.
+    ok(tts.cached("Анемия — это снижение гемоглобина.", "mentor", 1.0) is not None, "готовая фраза находится в кэше")
+    ok(tts.cached("Этой фразы нет", "mentor", 1.0) is None, "незнакомая фраза в кэш не попадает")
+    misses_before = tts.cache.misses
+    tts.cached("Этой фразы нет", "mentor", 1.0)
+    ok(tts.cache.misses == misses_before, "проверка кэша для базовой реплики не портит статистику")
+
+    # Перебили ход, пока Inworld отвечал: это видно в /ready, а не тишина без причины.
+    gate = asyncio.Event()
+
+    async def hanging(request: httpx.Request) -> httpx.Response:
+        await gate.wait()
+        return httpx.Response(200, json={"audio": {"url": "https://fal.media/a.wav"}})
+
+    stuck = InworldTts("secret-key", base_url="https://fal.run", timeout=5.0)
+    stuck._client = httpx.AsyncClient(transport=httpx.MockTransport(hanging))
+    task = asyncio.create_task(stuck.synth("Долгая фраза", "mentor"))
+    await asyncio.sleep(0.02)
+    task.cancel()
+    try:
+        await task
+    except asyncio.CancelledError:
+        pass
+    st = stuck.stats()
+    ok(st.get("cancelled") == 1 and "отменено" in str(st.get("error", "")), "отмена хода видна в /ready")
+
+    # Прогрев базовых реплик кладёт их в кэш и цепочка отдаёт их без сети.
+    chain_tts = InworldTts("secret-key", base_url="https://fal.run", model="fal-ai/inworld-tts", timeout=5.0)
+    chain_tts._client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    warm_chain = TtsChain(chain_tts, None)
+    warmed = await warm_chain.warm_phrases([("Понял.", "eugene", 1.0), ("Хорошо.", "baya", 0.95)])
+    ok(warmed == 2, "базовые реплики синтезируются при старте")
+    ok(warm_chain.cached("Понял.", "eugene", 1.0) is not None, "базовая реплика после прогрева звучит из кэша")
+    ok(warm_chain.cached("Понял.", "eugene", 0.9) is None, "другой темп — другой ключ кэша")
+    ok(TtsChain(None, None).cached("Понял.", "mentor", 1.0) is None, "без провайдера кэш пуст")
 
     speech = TtsResult(b"\x00\x01", "pcm16", 24000, 0.0, "inworld")
     chain = TtsChain(FakePrimary(speech), None)
     ok(chain.name == "inworld" and chain.stats()["fallback"] is None, "запасного синтеза нет")
     ok(chain.enabled and chain.sample_rate == 24000, "цепочка отдаёт частоту Inworld")
     ok((await chain.synth("привет", "mentor")).provider == "inworld", "основной синтез отвечает")
+
+    from app.voice import config as vc
+
+    ok(vc.INWORLD_TTS_TIMEOUT <= 6.0, "таймаут фразы не держит ход 20 секунд")
+    ok(len(vc.INWORLD_TTS_ACK_PHRASES) >= 3, "есть набор базовых реплик")
+    if sys.version_info >= (3, 10):
+        # config.py использует `X | None` в pydantic-полях — на 3.9 не импортируется.
+        import app.voice.tts as tts_mod
+        from config import settings
+
+        old_key, old_url = settings.IMAGE_API_KEY, settings.IMAGE_BASE_URL
+        try:
+            settings.IMAGE_API_KEY = "k"
+            settings.IMAGE_BASE_URL = "https://relay.example"
+            tts_mod._singleton = None
+            built = tts_mod.get_tts()
+            ok(getattr(built.primary, "base_url", "") == "https://relay.example", "Inworld ходит через IMAGE_BASE_URL, как в рабочей версии")
+        finally:
+            tts_mod._singleton = None
+            settings.IMAGE_API_KEY, settings.IMAGE_BASE_URL = old_key, old_url
 
     failed = TtsChain(FakePrimary(fail=True), None)
     ok(await failed.synth("привет", "mentor") is None, "сбой Fal не роняет разговор — ответ остаётся текстом")

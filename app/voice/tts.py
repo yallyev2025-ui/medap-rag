@@ -11,6 +11,7 @@ Inworld-клиент живёт в `app/voice/inworld_tts.py`: русские г
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import math
 import threading
@@ -54,6 +55,14 @@ class LruCache:
                 return None
             self._items.move_to_end(key)
             self.hits += 1
+            return item
+
+    def peek(self, key: str) -> TtsResult | None:
+        """Посмотреть без сети и без счётчиков: есть ли фраза уже в кэше."""
+        with self._lock:
+            item = self._items.get(key)
+            if item is not None:
+                self._items.move_to_end(key)
             return item
 
     def put(self, key: str, value: TtsResult) -> None:
@@ -173,6 +182,29 @@ class TtsChain:
         except Exception as exc:
             logger.warning("Прогрев %s не удался: %s", getattr(self.primary, "name", "?"), exc)
 
+    async def warm_phrases(self, items: list[tuple[str, str, float]], concurrency: int = 4) -> int:
+        """Заранее синтезировать короткие реплики в кэш: потом они звучат мгновенно."""
+        if self.primary is None or not items:
+            return 0
+        sem = asyncio.Semaphore(max(1, concurrency))
+
+        async def one(text: str, voice: str, rate: float) -> int:
+            async with sem:
+                return 1 if await self.synth(text, voice, rate) is not None else 0
+
+        done = await asyncio.gather(*(one(*item) for item in items), return_exceptions=True)
+        return sum(1 for item in done if item == 1)
+
+    def cached(self, text: str, voice: str, rate: float = 1.0) -> TtsResult | None:
+        """Готовая фраза из кэша (без сети). None — в кэше нет."""
+        lookup = getattr(self.primary, "cached", None)
+        if not callable(lookup):
+            return None
+        try:
+            return lookup(text, voice, rate)
+        except Exception:
+            return None
+
     def stats(self) -> dict[str, object]:
         return {
             "provider": self.name,
@@ -203,7 +235,9 @@ def get_tts():
 
                         primary = InworldTts(
                             settings.IMAGE_API_KEY,
-                            vc.FAL_BASE_URL,
+                            # Как в рабочей версии 10.12: адрес из настроек, если
+                            # там релей — он быстрее прямого fal.run.
+                            settings.IMAGE_BASE_URL or vc.FAL_BASE_URL,
                             vc.INWORLD_TTS_MODEL,
                             vc.INWORLD_TTS_TIMEOUT,
                             sample_rate=vc.INWORLD_TTS_SAMPLE_RATE,

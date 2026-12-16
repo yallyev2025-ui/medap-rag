@@ -80,6 +80,11 @@ class InworldTts:
         self._client: httpx.AsyncClient | None = None
         self._sem = asyncio.Semaphore(max(1, concurrency))
         self.last_error = ""
+        self.last_ms: int | None = None
+        self.last_post_ms: int | None = None
+        self.last_audio_ms: int | None = None
+        self.last_ok_at = ""
+        self.cancelled = 0
 
     @property
     def enabled(self) -> bool:
@@ -95,9 +100,43 @@ class InworldTts:
             "cache_misses": self.cache.misses,
             "cache_mb": round(self.cache.size_bytes / 1024 / 1024, 1),
         }
+        # Видно в /ready: сколько занял последний синтез и где именно время —
+        # ответ Fal (post_ms) или скачивание WAV (audio_ms).
+        if self.last_ms is not None:
+            result["last_ms"] = self.last_ms
+        if self.last_post_ms is not None:
+            result["post_ms"] = self.last_post_ms
+        if self.last_audio_ms is not None:
+            result["audio_ms"] = self.last_audio_ms
+        if self.last_ok_at:
+            result["last_ok_at"] = self.last_ok_at
+        if self.cancelled:
+            result["cancelled"] = self.cancelled
         if self.last_error:
             result["error"] = self.last_error[:300]
         return result
+
+    def _speaker(self, voice: str) -> str:
+        return VOICE_MAP.get(voice, VOICE_MAP["mentor"])
+
+    def _key(self, clean: str, speaker: str, rate: float) -> str:
+        return hashlib.sha256(f"inworld|{self.model}|{speaker}|{rate:.3f}|{clean}".encode("utf-8")).hexdigest()
+
+    def cached(self, text: str, voice: str, rate: float = 1.0) -> TtsResult | None:
+        """Готовая фраза из кэша без сети и без изменения счётчиков.
+
+        Нужен базовым репликам: они синтезируются при старте и должны звучать
+        сразу, не ожидая Fal и не сдвигая статистику промахов.
+        """
+        clean = " ".join(text.replace("**", "").split())
+        if not clean or not self.enabled:
+            return None
+        rate = max(0.5, min(1.5, float(rate or 1.0)))
+        key = self._key(clean, self._speaker(voice), rate)
+        item = self.cache.peek(key)
+        if item is None:
+            return None
+        return TtsResult(item.audio, item.fmt, item.sample_rate, 0.0, "inworld", cached=True)
 
     def _http(self) -> httpx.AsyncClient:
         """Постоянный клиент: соединение и TLS переиспользуются между фразами."""
@@ -120,19 +159,23 @@ class InworldTts:
             logger.warning("Inworld TTS: прогрев не удался: %s", exc)
             return False
 
-    async def _fetch_audio(self, client: httpx.AsyncClient, text: str, speaker: str) -> bytes:
+    async def _fetch_audio(self, client: httpx.AsyncClient, text: str, speaker: str) -> tuple[bytes, int, int]:
+        # Safety checker выключен: это лишний проход по тексту на каждой фразе
+        # (в схеме Fal авторизованный ключ может его отключить).
         payload = {
             "text": text,
             "voice": speaker,
             "sample_rate_hertz": self.sample_rate,
-            "enable_safety_checker": True,
+            "enable_safety_checker": False,
         }
         async with self._sem:
+            started = time.monotonic()
             response = await client.post(
                 f"{self.base_url}/{self.model}",
                 headers={"Authorization": f"Key {self.api_key}"},
                 json=payload,
             )
+            post_ms = round((time.monotonic() - started) * 1000)
             if response.status_code in (401, 403):
                 raise RuntimeError(f"Inworld {response.status_code}: ключ не принят")
             if response.status_code >= 400:
@@ -140,18 +183,20 @@ class InworldTts:
             url = str((response.json().get("audio") or {}).get("url") or "")
             if not url:
                 raise RuntimeError("Inworld не вернул ссылку на звук")
+            download = time.monotonic()
             audio = await client.get(url)
+            audio_ms = round((time.monotonic() - download) * 1000)
             if audio.status_code != 200 or not audio.content:
                 raise RuntimeError(f"Inworld audio {audio.status_code}")
-            return audio.content
+            return audio.content, post_ms, audio_ms
 
     async def synth(self, text: str, voice: str, rate: float = 1.0, **_unused: object) -> TtsResult | None:
         clean = " ".join(text.replace("**", "").split())
         if not clean or not self.enabled:
             return None
         rate = max(0.5, min(1.5, float(rate or 1.0)))
-        speaker = VOICE_MAP.get(voice, VOICE_MAP["mentor"])
-        key = hashlib.sha256(f"inworld|{self.model}|{speaker}|{rate:.3f}|{clean}".encode("utf-8")).hexdigest()
+        speaker = self._speaker(voice)
+        key = self._key(clean, speaker, rate)
         cached = self.cache.get(key)
         if cached is not None:
             return TtsResult(cached.audio, cached.fmt, cached.sample_rate, 0.0, "inworld", cached=True)
@@ -164,13 +209,24 @@ class InworldTts:
             client = self._http()
             parts: list[bytes] = []
             for piece in pieces:
-                data = await self._fetch_audio(client, piece, speaker)
+                data, post_ms, audio_ms = await self._fetch_audio(client, piece, speaker)
+                self.last_post_ms = post_ms
+                self.last_audio_ms = audio_ms
                 pcm_part = await asyncio.to_thread(_decode_pcm, data, self.sample_rate)
                 if not pcm_part:
                     raise RuntimeError("Inworld: не удалось разобрать звук")
                 parts.append(pcm_part)
+        except asyncio.CancelledError:
+            # Ход перебили, пока Inworld отвечал: это не ошибка сети, но в /ready
+            # должно быть видно, что запрос был и не дошёл.
+            self.cancelled += 1
+            self.last_error = "отменено: перебили ход"
+            self.last_ms = round((time.monotonic() - started) * 1000)
+            logger.info("Inworld TTS отменён через %.1f с", time.monotonic() - started)
+            raise
         except Exception as exc:
             self.last_error = str(exc)[:300]
+            self.last_ms = round((time.monotonic() - started) * 1000)
             logger.warning("Inworld TTS не ответил за %.1f с: %s", time.monotonic() - started, exc)
             return None
 
@@ -183,7 +239,16 @@ class InworldTts:
         self.cache.put(key, result)
         USAGE.tts(len(clean))
         self.last_error = ""
-        logger.info("Inworld TTS: %.2f с, %d байт, %s", time.monotonic() - started, len(pcm), speaker)
+        self.last_ms = round((time.monotonic() - started) * 1000)
+        self.last_ok_at = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+        logger.info(
+            "Inworld TTS: %.2f с (Fal %d мс, WAV %d мс), %d байт, %s",
+            time.monotonic() - started,
+            self.last_post_ms or 0,
+            self.last_audio_ms or 0,
+            len(pcm),
+            speaker,
+        )
         return result
 
 
