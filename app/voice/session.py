@@ -35,6 +35,7 @@ from app.voice.deepgram_stt import DeepgramError
 from app.voice.metrics import TurnMetrics, record_probe
 from app.voice.store import SessionStore, Snapshot
 from app.voice.text import split_tts
+from app.voice.tts import TtsResult
 from app.voice.usage import USAGE
 from app.voice.vad import Endpointer, SileroVad, rms as pcm_rms
 from app.observability.context import request_context
@@ -161,7 +162,41 @@ class VoiceSession:
         # Потоковый синтез: канал на персонажа и скорость.
         self._live: Any = None
         self._live_key: tuple[str, float] | None = None
+        self._tts_failed_turn: int | None = None
         self.closed = False
+
+    def _cached_phrase(self, text: str) -> TtsResult | None:
+        """Готовая короткая реплика из кэша: текущая скорость, затем родная скорость персонажа.
+
+        Прогрев кладёт реплики под `persona.rate`, а клиент присылает `rate` (по
+        умолчанию 1.0). Без второй попытки приветствие и «Понял.» не находились
+        в кэше для kind/strict/cheerful/professor и молчали.
+        """
+        lookup = getattr(self.tts, "cached", None)
+        if not callable(lookup):
+            return None
+        rates = [self.rate]
+        if abs(self.rate - self.persona.rate) > 0.001:
+            rates.append(self.persona.rate)
+        for rate in rates:
+            result = lookup(text, self.persona.voice, rate)
+            if result is not None and result.audio:
+                return result
+        return None
+
+    async def _notify_tts_failure(self, turn_id: int) -> None:
+        """Сказать клиенту, что озвучки не будет, один раз за ход."""
+        if self._tts_failed_turn == turn_id:
+            return
+        self._tts_failed_turn = turn_id
+        await self._send(
+            protocol.error(
+                "tts_failed",
+                "Озвучка недоступна — ответ останется текстом.",
+                retryable=True,
+                turn_id=turn_id,
+            )
+        )
 
     # --- отправка -----------------------------------------------------------
     async def _send(self, payload: dict[str, object]) -> None:
@@ -273,82 +308,45 @@ class VoiceSession:
         self.history.append({"role": "assistant", "text": text})
         self.history = self.history[-vc.HISTORY_TURNS:]
         self._save()
-        # Сначала озвучиваем приветствие через тот же живой канал, который
-        # потом озвучит ответ: соединение Deepgram прогрето заранее, первый
-        # ответ не платит за handshake.
-        played = False
-        live = await self._live_tts()
-        if live is not None:
-            sent = 0
-            header = False
+        # Приветствие — готовая фраза из кэша (прогрета при старте под каждый
+        # голос/темп): первый звук не ждёт Fal. Если кэш ещё пуст — обычный синтез.
+        result = self._cached_phrase(text)
+        if result is None:
             try:
-                async for piece in live.speak(text):
-                    if not piece:
-                        continue
-                    if not header:
-                        header = True
-                        await self._set_state("speaking")
-                        await self._send(
-                            {
-                                "t": JSON_AUDIO,
-                                "seq": 1,
-                                "format": "pcm16",
-                                "sampleRate": vc.DEEPGRAM_TTS_SAMPLE_RATE,
-                                "durationMs": int(len(text) / 15 * 1000),
-                                "text": text,
-                                "turnId": turn,
-                                "provider": "deepgram",
-                                "cached": False,
-                                "stream": True,
-                            }
-                        )
-                    for offset in range(0, len(piece), AUDIO_CHUNK):
-                        block = piece[offset:offset + AUDIO_CHUNK]
-                        await self._send_bytes(block)
-                        sent += len(block)
+                # Холодный кэш: не держим цикл WS дольше короткого предела —
+                # иначе нельзя перебить или задать новый вопрос.
+                result = await asyncio.wait_for(
+                    self.tts.synth(text, self.persona.voice, self.rate),
+                    timeout=vc.GREETING_TTS_TIMEOUT,
+                )
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
-                logger.warning("Потоковое приветствие не удалось: %s", exc)
-            if sent:
-                # Уже прозвучавшую часть не синтезируем заново.
-                await self._send(
-                    {
-                        "t": "audio_end",
-                        "seq": 1,
-                        "turnId": turn,
-                        "durationMs": int(sent / 2 / vc.DEEPGRAM_TTS_SAMPLE_RATE * 1000),
-                    }
-                )
-                played = True
-            if not played:
-                await self._drop_live()
-        if not played:
-            result = None
-            try:
-                result = await self.tts.synth(text, self.persona.voice, self.rate)
-            except Exception as exc:
-                # Без озвучки приветствие всё равно видно и машет — это не сбой звонка.
+                # Без озвучки приветствие всё равно видно и машет — это не сбой звонка,
+                # но клиент должен знать, что звука не будет.
                 logger.warning("Приветствие без звука: %s", exc)
-            if result is not None:
-                await self._set_state("speaking")
-                duration_ms = int(len(result.audio) / 2 / result.sample_rate * 1000) if result.fmt == "pcm16" else 0
-                await self._send(
-                    {
-                        "t": JSON_AUDIO,
-                        "seq": 1,
-                        "format": result.fmt,
-                        "sampleRate": result.sample_rate,
-                        "durationMs": duration_ms,
-                        "text": text,
-                        "turnId": turn,
-                        "provider": result.provider,
-                        "cached": result.cached,
-                    }
-                )
-                for offset in range(0, len(result.audio), AUDIO_CHUNK):
-                    await self._send_bytes(result.audio[offset:offset + AUDIO_CHUNK])
-                await self._send({"t": "audio_end", "seq": 1, "turnId": turn})
+        if result is not None:
+            await self._set_state("speaking")
+            duration_ms = int(len(result.audio) / 2 / result.sample_rate * 1000) if result.fmt == "pcm16" else 0
+            await self._send(
+                {
+                    "t": JSON_AUDIO,
+                    "seq": 1,
+                    "format": result.fmt,
+                    "sampleRate": result.sample_rate,
+                    "durationMs": duration_ms,
+                    "text": text,
+                    "turnId": turn,
+                    "provider": result.provider,
+                    "cached": result.cached,
+                }
+            )
+            for offset in range(0, len(result.audio), AUDIO_CHUNK):
+                await self._send_bytes(result.audio[offset:offset + AUDIO_CHUNK])
+            await self._send({"t": "audio_end", "seq": 1, "turnId": turn})
+        else:
+            logger.warning("Приветствие осталось без звука: TTS не ответил")
+            await self._notify_tts_failure(turn)
         await self._send({"t": "turn_end", "turnId": turn, "reason": "done"})
         await self._set_state("listening")
 
@@ -967,6 +965,9 @@ class VoiceSession:
         try:
             async with httpx.AsyncClient(timeout=timeout) as client:
                 async with client.stream("POST", f"{self.site_url}/api/call/turn", data=form) as response:
+                    # Заголовки сайта: сюда входит загрузка конспекта. Разница с
+                    # first_token_ms — это ответ модели до первого say.
+                    metrics.mark("site_headers")
                     if response.status_code != 200:
                         body = (await response.aread()).decode("utf-8", "ignore")[:300]
                         logger.warning("call/turn %s: %s", response.status_code, body)
@@ -1001,6 +1002,10 @@ class VoiceSession:
                                 first_say = True
                                 metrics.mark("first_token")
                             say_queue.put_nowait(event)
+                        elif kind == "stage":
+                            # Сайт сообщает, сколько заняла загрузка конспекта.
+                            if "contextMs" in event:
+                                metrics.set("site_context_ms", event.get("contextMs"))
                         elif kind == "heard":
                             heard = str(event.get("text") or "")
                             # Сайт присылает тот же транскрипт (иногда исправленный).
@@ -1104,8 +1109,7 @@ class VoiceSession:
             return 0
         # Реплики чередуются по кругу, чтобы одно и то же слово не бесило.
         phrase = phrases[(max(1, turn_id) - 1) % len(phrases)]
-        lookup = getattr(self.tts, "cached", None)
-        result = lookup(phrase, self.persona.voice, self.rate) if callable(lookup) else None
+        result = self._cached_phrase(phrase)
         if result is None or not result.audio:
             return 0
         self._mark_first_audio(metrics, 1, ack=True)
@@ -1211,6 +1215,9 @@ class VoiceSession:
                     logger.warning("TTS куска не удался: %s", exc)
                     result = None
                 if result is None:
+                    # Текст уже ушёл в чат; молчать о сбое озвучки нельзя.
+                    if self._cancelled_turn != turn_id:
+                        await self._notify_tts_failure(turn_id)
                     continue
                 self._mark_first_audio(metrics, seq)
                 await self._set_state("speaking")

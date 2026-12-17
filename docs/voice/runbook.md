@@ -89,8 +89,8 @@ Silero VAD (детектор конца реплики) остаётся. `TTS_P
 | «Слишком много запросов распознавания» | 429 | подождать несколько секунд; проверить, нет ли дублей сессий |
 | «Не расслышал» на любой громкости | ключ, сеть или формат | `/ready` → `voice.stt.recent` (`ok`/`empty`/`stream_error`), `voice.stt.error` |
 | Отвечает долго | LLM/сеть, а не STT | `/ready` → `voice.last_turn` (`stt_ms`, `first_audio_ms`, `voice_start_ms`) |
-| Нет звука, текст есть | TTS отказ/таймаут | `/ready` → `voice.tts.primary`: `error`, `cancelled`, `last_ms`, `post_ms` (ответ Fal), `audio_ms` (скачивание WAV), `last_ok_at`; `voice.stt.usage.errors`; ответ остаётся текстом |
-| Первый звук должен быть сразу | базовые реплики не прогрелись | `/ready` → `voice.tts.primary.cache_mb` > 0; в логе «базовых реплик в кэше N/M» |
+| Нет звука, текст есть | TTS отказ/таймаут | `/ready` → `voice.tts.primary`: `failures`, `error`, `error_at`, `cancelled`, `cancelled_at`, `last_ms`, `post_ms` (ответ Fal), `audio_ms` (скачивание WAV), `last_ok_at`; `voice.tts_warmup`; клиент получает `tts_failed`, ответ остаётся текстом |
+| Первый звук должен быть сразу | базовые реплики/приветствия не прогрелись | `/ready` → `voice.tts.primary.cache_mb` > 0 и `voice.tts_warmup` (`acks`/`greetings` из `acks_total`/`greetings_total`); в логе «в кэше базовых реплик N/M, приветствий K/L» |
 | Обрыв WS | сеть/простой | клиент переподключается; история и экзамен восстанавливаются из снапшота |
 | `voice.tts.provider = off` | нет `IMAGE_API_KEY` (Fal) | задать ключ Fal и перезапустить контейнер |
 | Расход растёт | длинные реплики/TTS | `voice.stt.usage`: `stt_seconds`, `tts_chars`, `estimated_usd` |

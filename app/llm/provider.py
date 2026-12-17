@@ -41,6 +41,10 @@ PROVIDER_ERROR_MESSAGE = "Произошла ошибка, попробуй по
 # У «рассуждающих» моделей OpenAI (GPT-5.x, GPT-6.x, o-серия) часть лимита вывода уходит на
 # «мысли»; при малом лимите ответ получается пустым — держим нижний порог.
 REASONING_MIN_OUTPUT_TOKENS = 2000
+# Голосовой звонок: рассуждения просим минимальные, но небольшой запас на них
+# оставляем — иначе модель может потратить весь лимит на скрытые «мысли» и
+# вернуть пустой текст (тогда звонок ждёт повтор). Это не 2000 токенов.
+VOICE_REASONING_MIN_OUTPUT_TOKENS = 800
 _REASONING_MODEL = re.compile(r"^(gpt-[56]|o\d)", re.IGNORECASE)
 
 
@@ -353,19 +357,27 @@ def _build_request(
     temperature: float,
     max_tokens: int,
     json_mode: bool,
+    *,
+    reasoning: bool = True,
 ) -> dict[str, Any]:
     """Тело запроса под конкретного провайдера и модель.
 
     OpenAI: `max_completion_tokens` (его понимают и gpt-4.1, и GPT-5.x/6.x), а у
     рассуждающих моделей нет произвольной `temperature`, зато есть
     `reasoning_effort` — для разбора фото и оценки глубокие рассуждения не нужны.
-    DeepSeek остаётся на классическом `max_tokens` + `temperature`.
+    Для голосового звонка (`reasoning=False`) не раздуваем потолок до 2000
+    токенов и просим минимальные рассуждения: первый видимый токен приходит
+    раньше. DeepSeek остаётся на классическом `max_tokens` + `temperature`.
     """
     request: dict[str, Any] = {"model": model, "messages": messages}
     if provider_key == OPENAI:
         if _is_reasoning_model(model):
-            request["max_completion_tokens"] = max(max_tokens, REASONING_MIN_OUTPUT_TOKENS)
-            request["reasoning_effort"] = "low"
+            if reasoning:
+                request["max_completion_tokens"] = max(max_tokens, REASONING_MIN_OUTPUT_TOKENS)
+                request["reasoning_effort"] = "low"
+            else:
+                request["max_completion_tokens"] = max(max_tokens, VOICE_REASONING_MIN_OUTPUT_TOKENS)
+                request["reasoning_effort"] = "minimal"
         else:
             request["max_completion_tokens"] = max_tokens
             request["temperature"] = temperature
@@ -377,22 +389,42 @@ def _build_request(
     return request
 
 
-async def _call_with_compat(provider_key: str, client: openai.AsyncOpenAI, request: dict[str, Any]) -> Any:
+async def _call_with_compat(
+    provider_key: str,
+    client: openai.AsyncOpenAI,
+    request: dict[str, Any],
+    *,
+    stream: bool = False,
+    reasoning: bool = True,
+) -> Any:
     """Один вызов с автоподстройкой: параметр, который модель не принимает (400),
     снимается/заменяется один раз; «модели нет» (404) у OpenAI — переход к следующей
     модели из цепочки OPENAI_MODEL_FALLBACKS. `request` меняется на месте, чтобы
-    следующая попытка и учёт расхода видели реально сработавшую модель."""
+    следующая попытка и учёт расхода видели реально сработавшую модель.
+
+    `stream=True` возвращает поток Completions так же, как обычный вызов: ошибки
+    400/404 обрабатываются до чтения потока, поэтому озвучка не откатывается
+    молча на полный ответ.
+    """
     dropped: set[str] = set()
     tried = {request["model"]}
+    extra: dict[str, Any] = {"stream": True} if stream else {}
     while True:
         try:
-            return await client.chat.completions.create(**request)
+            return await client.chat.completions.create(**request, **extra)
         except openai.APIError as exc:
             param = _incompatible_param(exc, request, dropped)
             if param:
                 dropped.add(param)
-                logger.warning("Модель %s не принимает параметр %s — повтор без него", request["model"], param)
                 value = request.pop(param)
+                if param == "reasoning_effort" and value == "minimal":
+                    # Не все модели знают «minimal»: пробуем хотя бы «low», а
+                    # если и его не примут — следующий проход снимет параметр.
+                    dropped.discard(param)
+                    request["reasoning_effort"] = "low"
+                    logger.warning("Модель %s не принимает reasoning_effort=minimal — пробую low", request["model"])
+                    continue
+                logger.warning("Модель %s не принимает параметр %s — повтор без него", request["model"], param)
                 if param == "max_tokens":
                     request["max_completion_tokens"] = value
                 elif param == "max_completion_tokens":
@@ -408,6 +440,7 @@ async def _call_with_compat(provider_key: str, client: openai.AsyncOpenAI, reque
                         request.get("temperature", 0.2),
                         request.get("max_completion_tokens") or request.get("max_tokens") or settings.MAX_OUTPUT_TOKENS,
                         "response_format" in request,
+                        reasoning=reasoning,
                     )
                     request.clear()
                     request.update(fresh)

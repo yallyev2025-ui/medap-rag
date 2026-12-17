@@ -235,9 +235,10 @@ def get_tts():
 
                         primary = InworldTts(
                             settings.IMAGE_API_KEY,
-                            # Как в рабочей версии 10.12: адрес из настроек, если
-                            # там релей — он быстрее прямого fal.run.
-                            settings.IMAGE_BASE_URL or vc.FAL_BASE_URL,
+                            # Прямой Fal, как в рабочей версии до Deepgram:
+                            # IMAGE_BASE_URL на проде может указывать на релей,
+                            # который тормозит или не принимает Inworld.
+                            vc.FAL_BASE_URL,
                             vc.INWORLD_TTS_MODEL,
                             vc.INWORLD_TTS_TIMEOUT,
                             sample_rate=vc.INWORLD_TTS_SAMPLE_RATE,

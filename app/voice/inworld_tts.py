@@ -80,11 +80,15 @@ class InworldTts:
         self._client: httpx.AsyncClient | None = None
         self._sem = asyncio.Semaphore(max(1, concurrency))
         self.last_error = ""
+        self.last_error_at = ""
+        self.last_ok_at = ""
+        self.failures = 0
+        self.cancelled = 0
+        self.last_cancel_at = ""
+        self.last_cancel_ms: int | None = None
         self.last_ms: int | None = None
         self.last_post_ms: int | None = None
         self.last_audio_ms: int | None = None
-        self.last_ok_at = ""
-        self.cancelled = 0
 
     @property
     def enabled(self) -> bool:
@@ -110,10 +114,18 @@ class InworldTts:
             result["audio_ms"] = self.last_audio_ms
         if self.last_ok_at:
             result["last_ok_at"] = self.last_ok_at
+        if self.failures:
+            result["failures"] = self.failures
         if self.cancelled:
             result["cancelled"] = self.cancelled
+        if self.last_cancel_at:
+            result["cancelled_at"] = self.last_cancel_at
+        if self.last_cancel_ms is not None:
+            result["cancel_ms"] = self.last_cancel_ms
         if self.last_error:
             result["error"] = self.last_error[:300]
+        if self.last_error_at:
+            result["error_at"] = self.last_error_at
         return result
 
     def _speaker(self, voice: str) -> str:
@@ -138,13 +150,17 @@ class InworldTts:
             return None
         return TtsResult(item.audio, item.fmt, item.sample_rate, 0.0, "inworld", cached=True)
 
+    def _new_client(self) -> httpx.AsyncClient:
+        """Новый HTTP-клиент со стандартными таймаутами и лимитами пула."""
+        return httpx.AsyncClient(
+            timeout=httpx.Timeout(self.timeout, connect=vc.INWORLD_TTS_CONNECT_TIMEOUT),
+            limits=httpx.Limits(max_connections=16, max_keepalive_connections=8, keepalive_expiry=90.0),
+        )
+
     def _http(self) -> httpx.AsyncClient:
         """Постоянный клиент: соединение и TLS переиспользуются между фразами."""
         if self._client is None or self._client.is_closed:
-            self._client = httpx.AsyncClient(
-                timeout=httpx.Timeout(self.timeout, connect=vc.INWORLD_TTS_CONNECT_TIMEOUT),
-                limits=httpx.Limits(max_connections=16, max_keepalive_connections=8, keepalive_expiry=90.0),
-            )
+            self._client = self._new_client()
         return self._client
 
     async def warmup(self) -> bool:
@@ -190,6 +206,23 @@ class InworldTts:
                 raise RuntimeError(f"Inworld audio {audio.status_code}")
             return audio.content, post_ms, audio_ms
 
+    @staticmethod
+    def _now() -> str:
+        return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+
+    async def _fetch_with_retry(self, text: str, speaker: str) -> tuple[bytes, int, int]:
+        """Один запрос в Fal; при обрыве/таймауте сети — одна попытка через свежий клиент.
+
+        Свежий клиент не ломает параллельные фразы на общем keep-alive-клиенте:
+        старые соединения продолжают работать, а повтор получает чистое TLS-соединение.
+        """
+        try:
+            return await self._fetch_audio(self._http(), text, speaker)
+        except (httpx.TimeoutException, httpx.TransportError) as exc:
+            logger.warning("Inworld TTS: сбой соединения (%s) — одна повторная попытка", exc)
+            async with self._new_client() as fresh:
+                return await self._fetch_audio(fresh, text, speaker)
+
     async def synth(self, text: str, voice: str, rate: float = 1.0, **_unused: object) -> TtsResult | None:
         clean = " ".join(text.replace("**", "").split())
         if not clean or not self.enabled:
@@ -206,10 +239,9 @@ class InworldTts:
         pieces = [clean] if len(clean) <= 2000 else (split_tts(clean, limit=1900) or [clean[:1900]])
         started = time.monotonic()
         try:
-            client = self._http()
             parts: list[bytes] = []
             for piece in pieces:
-                data, post_ms, audio_ms = await self._fetch_audio(client, piece, speaker)
+                data, post_ms, audio_ms = await self._fetch_with_retry(piece, speaker)
                 self.last_post_ms = post_ms
                 self.last_audio_ms = audio_ms
                 pcm_part = await asyncio.to_thread(_decode_pcm, data, self.sample_rate)
@@ -218,14 +250,17 @@ class InworldTts:
                 parts.append(pcm_part)
         except asyncio.CancelledError:
             # Ход перебили, пока Inworld отвечал: это не ошибка сети, но в /ready
-            # должно быть видно, что запрос был и не дошёл.
+            # должно быть видно, что запрос был и не дошёл. Причину прошлой
+            # настоящей ошибки не затираем — у неё своя метка времени.
             self.cancelled += 1
-            self.last_error = "отменено: перебили ход"
-            self.last_ms = round((time.monotonic() - started) * 1000)
+            self.last_cancel_at = self._now()
+            self.last_cancel_ms = round((time.monotonic() - started) * 1000)
             logger.info("Inworld TTS отменён через %.1f с", time.monotonic() - started)
             raise
         except Exception as exc:
+            self.failures += 1
             self.last_error = str(exc)[:300]
+            self.last_error_at = self._now()
             self.last_ms = round((time.monotonic() - started) * 1000)
             logger.warning("Inworld TTS не ответил за %.1f с: %s", time.monotonic() - started, exc)
             return None
@@ -238,9 +273,8 @@ class InworldTts:
         result = TtsResult(pcm, "pcm16", out_rate, 0.0, "inworld")
         self.cache.put(key, result)
         USAGE.tts(len(clean))
-        self.last_error = ""
         self.last_ms = round((time.monotonic() - started) * 1000)
-        self.last_ok_at = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+        self.last_ok_at = self._now()
         logger.info(
             "Inworld TTS: %.2f с (Fal %d мс, WAV %d мс), %d байт, %s",
             time.monotonic() - started,

@@ -71,11 +71,15 @@ def _settings():
     return settings
 
 
+_warm_status: dict[str, int] = {"acks": 0, "greetings": 0, "acks_total": 0, "greetings_total": 0}
+
+
 async def warmup() -> None:
     """Прогрев в фоне при старте приложения: первый ответ не платит за загрузку весов."""
     settings = _settings()
     if not settings.VOICE_V2:
         return
+    tts = None
     try:
         tts = get_tts()
         await tts.warmup()
@@ -83,19 +87,40 @@ async def warmup() -> None:
     except Exception as exc:
         logger.warning("Голос v2: прогрев TTS не удался: %s", exc)
         tts = None
-    # Базовые реплики под каждый персонаж: после конца речи звучат сразу, пока
-    # сайт и модель думают. В кэше — ноль запросов к Fal и ноль ожидания.
+    # Базовые реплики и приветствия под каждый персонаж: после старта и в
+    # начале звонка звучат сразу из кэша, не ожидая Fal. Приветствие — тоже
+    # готовая фраза, а не ход LLM: иначе на холодном кэше первый звук висел
+    # до таймаута (и мог не дойти вовсе).
     if tts is not None:
         try:
             from app.voice.session import PERSONAS
 
-            items = [
+            greetings = list(dict.fromkeys(vc.GREETINGS.values()))
+            ack_items = [
                 (phrase, persona.voice, persona.rate)
                 for persona in PERSONAS.values()
                 for phrase in vc.INWORLD_TTS_ACK_PHRASES
             ]
-            warmed = await tts.warm_phrases(items)
-            logger.info("Голос v2: базовых реплик в кэше %d/%d", warmed, len(items))
+            greet_items = [
+                (text, persona.voice, persona.rate)
+                for persona in PERSONAS.values()
+                for text in greetings
+            ]
+            acks = await tts.warm_phrases(ack_items)
+            greeted = await tts.warm_phrases(greet_items)
+            _warm_status.update(
+                acks=acks,
+                greetings=greeted,
+                acks_total=len(ack_items),
+                greetings_total=len(greet_items),
+            )
+            logger.info(
+                "Голос v2: в кэше базовых реплик %d/%d, приветствий %d/%d",
+                acks,
+                len(ack_items),
+                greeted,
+                len(greet_items),
+            )
         except Exception as exc:
             logger.warning("Голос v2: базовые реплики не прогрелись: %s", exc)
     try:
@@ -122,6 +147,7 @@ def status() -> dict[str, object]:
     return {
         "enabled": bool(_settings().VOICE_V2),
         "tts": get_tts().stats(),
+        "tts_warmup": dict(_warm_status),
         "stt": stt,
         "last_turn": last_turn(),
         "vad": vad_status(),

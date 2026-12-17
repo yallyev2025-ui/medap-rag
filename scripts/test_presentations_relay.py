@@ -55,7 +55,7 @@ async def fake_sonnet(system, user, max_tokens, json_mode, images=None):
     return pr.RelayResult(text='{"slide":1}', input_tokens=1200, cached_input_tokens=0, output_tokens=300, model="claude-sonnet-5-5")
 
 
-async def fake_luna(system, user, max_tokens, json_mode, images=None):
+async def fake_luna(system, user, max_tokens, json_mode, images=None, *, reasoning=True):
     calls.append(("luna", max_tokens, json_mode, len(images or [])))
     return pr.RelayResult(text="{}", input_tokens=500, cached_input_tokens=100, output_tokens=50, model="gpt-6-luna")
 

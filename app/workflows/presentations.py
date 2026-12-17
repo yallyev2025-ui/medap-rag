@@ -184,16 +184,24 @@ async def _sonnet(system: str, user: str, max_tokens: int, json_mode: bool, imag
     raise RelayError("Anthropic не ответил")  # недостижимо, для типизации
 
 
-async def _luna(system: str, user: str, max_tokens: int, json_mode: bool, images: list[dict] | None = None) -> RelayResult:
+async def _luna(
+    system: str,
+    user: str,
+    max_tokens: int,
+    json_mode: bool,
+    images: list[dict] | None = None,
+    *,
+    reasoning: bool = True,
+) -> RelayResult:
     if not settings.OPENAI_API_KEY:
         raise RelayError("Luna не подключена: в переменных бота нет OPENAI_API_KEY")
     content: object = user
     if images:
         content = [{"type": "text", "text": user}, *[{"type": "image_url", "image_url": {"url": f"data:{i['mime']};base64,{i['data']}"}} for i in images]]
     messages = [{"role": "system", "content": system}, {"role": "user", "content": content}]
-    request = llm._build_request(OPENAI, LUNA_MODEL, messages, 0.2, max_tokens, json_mode)  # noqa: SLF001
+    request = llm._build_request(OPENAI, LUNA_MODEL, messages, 0.2, max_tokens, json_mode, reasoning=reasoning)  # noqa: SLF001
     try:
-        response = await llm._call_with_compat(OPENAI, llm._client(OPENAI), request)  # noqa: SLF001
+        response = await llm._call_with_compat(OPENAI, llm._client(OPENAI), request, reasoning=reasoning)  # noqa: SLF001
     except llm.openai.APIError as exc:
         raise RelayError(f"OpenAI: {llm.classify_error(exc, OPENAI, request['model'])}") from exc
     choice = response.choices[0]
@@ -203,9 +211,9 @@ async def _luna(system: str, user: str, max_tokens: int, json_mode: bool, images
     # вместо того чтобы отдавать человеку «модель вернула пустой ответ».
     if not text.strip() and max_tokens < MAX_OUTPUT_TOKENS:
         bigger = min(MAX_OUTPUT_TOKENS, max(max_tokens * 2, max_tokens + 2000))
-        retry_request = llm._build_request(OPENAI, LUNA_MODEL, messages, 0.2, bigger, json_mode)  # noqa: SLF001
+        retry_request = llm._build_request(OPENAI, LUNA_MODEL, messages, 0.2, bigger, json_mode, reasoning=reasoning)  # noqa: SLF001
         try:
-            response = await llm._call_with_compat(OPENAI, llm._client(OPENAI), retry_request)  # noqa: SLF001
+            response = await llm._call_with_compat(OPENAI, llm._client(OPENAI), retry_request, reasoning=reasoning)  # noqa: SLF001
             choice = response.choices[0]
             text = choice.message.content or ""
             request = retry_request
@@ -222,18 +230,30 @@ async def _luna(system: str, user: str, max_tokens: int, json_mode: bool, images
     )
 
 
-async def _luna_stream(system: str, user: str, max_tokens: int, json_mode: bool, images: list[dict] | None = None):
-    """Поток Luna: те же сообщения и потолки, но текст отдаётся по кускам."""
+async def _luna_stream(
+    system: str,
+    user: str,
+    max_tokens: int,
+    json_mode: bool,
+    images: list[dict] | None = None,
+    *,
+    reasoning: bool = True,
+):
+    """Поток Luna: те же сообщения и потолки, но текст отдаётся по кускам.
+
+    Через `_call_with_compat`: модель, не принявшая параметр или потоковый
+    режим, не роняет звонок молча в обычный полный ответ.
+    """
     if not settings.OPENAI_API_KEY:
         raise RelayError("Luna не подключена: в переменных бота нет OPENAI_API_KEY")
     content: object = user
     if images:
         content = [{"type": "text", "text": user}, *[{"type": "image_url", "image_url": {"url": f"data:{i['mime']};base64,{i['data']}"}} for i in images]]
     messages = [{"role": "system", "content": system}, {"role": "user", "content": content}]
-    request = llm._build_request(OPENAI, LUNA_MODEL, messages, 0.2, max_tokens, json_mode)  # noqa: SLF001
+    request = llm._build_request(OPENAI, LUNA_MODEL, messages, 0.2, max_tokens, json_mode, reasoning=reasoning)  # noqa: SLF001
     client = llm._client(OPENAI)  # noqa: SLF001
     try:
-        stream = await client.chat.completions.create(**request, stream=True)
+        stream = await llm._call_with_compat(OPENAI, client, request, stream=True, reasoning=reasoning)  # noqa: SLF001
         async for chunk in stream:
             choice = chunk.choices[0] if getattr(chunk, "choices", None) else None
             delta = getattr(getattr(choice, "delta", None), "content", None) if choice is not None else None
@@ -254,6 +274,9 @@ async def stream(
     check_request(system, user, max_tokens, step)
     started = time.monotonic()
     prof = SONNET_PROFILE if model == "sonnet" else dataclasses.replace(profile(OPENAI), model_id=LUNA_MODEL)
+    # Голосовые шаги («call_*»): без долгих рассуждений — первый текст должен
+    # уйти в TTS как можно раньше, а не после скрытых «мыслей» модели.
+    reasoning = not step.startswith("call_")
     chars = 0
     try:
         if model == "sonnet":
@@ -262,7 +285,9 @@ async def stream(
             if result.text:
                 yield result.text
         else:
-            async for delta in _luna_stream(system, user, max_tokens, json_mode):
+            async for delta in _luna_stream(system, user, max_tokens, json_mode, reasoning=reasoning):
+                if not chars:
+                    logger.info("Luna stream: первый текст за %d мс (шаг %s)", (time.monotonic() - started) * 1000, step)
                 chars += len(delta)
                 yield delta
     except RelayError as exc:
@@ -294,8 +319,12 @@ async def complete(
     check_request(system, user, max_tokens, step, images)
     started = time.monotonic()
     prof = SONNET_PROFILE if model == "sonnet" else dataclasses.replace(profile(OPENAI), model_id=LUNA_MODEL)
+    reasoning = not step.startswith("call_")
     try:
-        result = await (_sonnet if model == "sonnet" else _luna)(system, user, max_tokens, json_mode, images)
+        if model == "sonnet":
+            result = await _sonnet(system, user, max_tokens, json_mode, images)
+        else:
+            result = await _luna(system, user, max_tokens, json_mode, images, reasoning=reasoning)
     except RelayError as exc:
         await record_usage(
             task="PRESENTATION_COMPLETE", profile=prof, input_tokens=0, cached_input_tokens=0, output_tokens=0,

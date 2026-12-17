@@ -122,7 +122,26 @@ async def main() -> None:
     broken._client = httpx.AsyncClient(transport=httpx.MockTransport(lambda request: httpx.Response(500, text="boom")))
     ok(await broken.synth("Текст", "mentor") is None and "500" in str(broken.stats().get("error", "")), "ошибка Fal — звука нет, причина видна в /ready")
     ok(isinstance(broken.stats().get("last_ms"), int), "у ошибки тоже есть время в /ready")
+    ok(broken.stats().get("failures") == 1 and broken.stats().get("error_at"), "счётчик сбоев и время ошибки видны в /ready")
     ok(tts._http() is tts._http(), "HTTP-клиент переиспользуется между фразами")
+
+    # Обрыв соединения до ответа Fal: одна повторная попытка через свежий клиент.
+    flaky_attempts: list[str] = []
+
+    def flaky(request: httpx.Request) -> httpx.Response:
+        flaky_attempts.append(f"{request.method} {request.url}")
+        if len(flaky_attempts) == 1:
+            raise httpx.ConnectError("обрыв соединения", request=request)
+        if request.method == "POST":
+            return httpx.Response(200, json={"audio": {"url": "https://fal.media/a.wav"}})
+        return httpx.Response(200, content=wav(pcm))
+
+    retry_tts = InworldTts("secret-key", base_url="https://fal.run", timeout=2.0)
+    retry_tts._client = httpx.AsyncClient(transport=httpx.MockTransport(flaky))
+    retry_tts._new_client = lambda: httpx.AsyncClient(transport=httpx.MockTransport(flaky))  # type: ignore[method-assign]
+    retried = await retry_tts.synth("Повтор после обрыва", "mentor", 1.0)
+    ok(retried is not None and retried.audio == pcm and len(flaky_attempts) >= 3, "после обрыва связи запрос повторяется и звук приходит")
+    ok(retry_tts.stats().get("failures", 0) == 0 and retry_tts.stats().get("last_ok_at"), "успешный повтор не считается сбоем")
 
     # Кэш без сети: базовые реплики берутся готовыми мгновенно.
     ok(tts.cached("Анемия — это снижение гемоглобина.", "mentor", 1.0) is not None, "готовая фраза находится в кэше")
@@ -148,7 +167,8 @@ async def main() -> None:
     except asyncio.CancelledError:
         pass
     st = stuck.stats()
-    ok(st.get("cancelled") == 1 and "отменено" in str(st.get("error", "")), "отмена хода видна в /ready")
+    ok(st.get("cancelled") == 1 and not st.get("error"), "отмена хода видна в /ready и не маскируется под ошибку сети")
+    ok(bool(st.get("cancelled_at")) and isinstance(st.get("cancel_ms"), int), "у отмены своя метка времени и длительность ожидания")
 
     # Прогрев базовых реплик кладёт их в кэш и цепочка отдаёт их без сети.
     chain_tts = InworldTts("secret-key", base_url="https://fal.run", model="fal-ai/inworld-tts", timeout=5.0)
@@ -168,8 +188,8 @@ async def main() -> None:
 
     from app.voice import config as vc
 
-    ok(vc.INWORLD_TTS_TIMEOUT <= 6.0, "таймаут фразы не держит ход 20 секунд")
-    ok(len(vc.INWORLD_TTS_ACK_PHRASES) >= 3, "есть набор базовых реплик")
+    ok(vc.INWORLD_TTS_TIMEOUT >= 20.0, "таймаут фразы 20 секунд, как в рабочей версии до Deepgram")
+    ok(len(vc.INWORLD_TTS_ACK_PHRASES) >= 4, "есть набор базовых реплик")
     if sys.version_info >= (3, 10):
         # config.py использует `X | None` в pydantic-полях — на 3.9 не импортируется.
         import app.voice.tts as tts_mod
@@ -181,7 +201,7 @@ async def main() -> None:
             settings.IMAGE_BASE_URL = "https://relay.example"
             tts_mod._singleton = None
             built = tts_mod.get_tts()
-            ok(getattr(built.primary, "base_url", "") == "https://relay.example", "Inworld ходит через IMAGE_BASE_URL, как в рабочей версии")
+            ok(getattr(built.primary, "base_url", "") == vc.FAL_BASE_URL, "Inworld ходит напрямую в fal.run, а не через IMAGE_BASE_URL")
         finally:
             tts_mod._singleton = None
             settings.IMAGE_API_KEY, settings.IMAGE_BASE_URL = old_key, old_url
